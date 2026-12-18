@@ -1,7 +1,7 @@
 # The unit tests on every pull request and on main. Sequentia Connect runs on its users' machines,
 # so it is tested on the oldest Node its package.json accepts (20) and on 22.
 #
-# Not run here, by design (CLAUDE.md):
+# Not run here, by design (see README.md):
 # - SKIPPED (needs a regtest stack and a browser): test/regtest/site-drive.mjs.
 # - SKIPPED (needs SeqLN nodes): test/seqln/test_connect_lightning.py.
 name: tests
