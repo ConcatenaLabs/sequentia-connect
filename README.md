@@ -157,7 +157,9 @@ sites already use, so a site supports it by adding a connector, not a code path.
 
     node --test test/*.test.mjs
 
-runs the daemon's doors and approvals with a stand-in stack. Against real parts:
+runs the daemon's doors, approvals and amount arithmetic with a stand-in stack. CI
+runs this suite on Node 20 and 22 on every pull request and on `main`. Against real
+parts (not run in CI):
 
 - `test/regtest/site-drive.mjs`: the SeqDEX site in headless Chromium trading through
   two daemons and two Core wallets on a private anchored chain (a post-only limit
@@ -170,9 +172,29 @@ runs the daemon's doors and approvals with a stand-in stack. Against real parts:
   invoice paid (and one refused) through the daemon in front of a SeqLN node, on
   SeqLN's own anchored regtest chain; run from a SeqLN checkout, as its header says.
 
-`vendor/` holds the extension's order arithmetic, covenant builder and relay client,
-unchanged (`vendor/EXTENSION_COMMIT` names the commit), and `market-plan.js` with its
-import paths pointed here.
+## Development
+
+- **Nothing signs or pays without terminal approval.** Every method that moves value
+  goes through `approver.ask` (`src/approve.mjs`) before anything is built or sent;
+  the prompt displays what moves as read by the daemon itself, never the site's
+  numbers.
+- **Credentials never reach a command line.** Node secrets are read from files at each
+  call, and child tools reach Sequentia Core through a one-use loopback door
+  (`takerDoor` in `src/market.mjs`) with a random password and an explicit method
+  allow-list. Never pass a real RPC URL with a password as an argument.
+- **Protocol compatibility.** The website provider protocol is defined in
+  [`sequentia-extension/doc/PROVIDER.md`](https://github.com/ConcatenaLabs/sequentia-extension/blob/master/doc/PROVIDER.md).
+  Add a method there first, then serve it here with the same name, parameters and
+  response shape; sites such as SeqDEX gate on `getCapabilities`.
+- **Vendored extension modules.** `vendor/` holds the extension's order arithmetic,
+  covenant builder and relay client, copied unchanged (`vendor/EXTENSION_COMMIT`
+  names the commit), except `vendor/market-plan.js`'s local import paths. Re-copy
+  it whole from `sequentia-extension`; do not edit vendored files in place here.
+- **No privileged asset, transparent by default.** Fees are paid in the asset given,
+  never falling back to a policy asset; the account address given to sites is the
+  unblinded one.
+- **Zero external dependencies.** Use Node.js built-in modules only, with no packages
+  from a package registry.
 
 ## License
 
