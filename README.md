@@ -25,7 +25,7 @@ sees them.
 | `getAccounts`, `getBalances`, `getAddress` | your addresses; every asset your Core wallet holds, each in its own atoms; BTC from your Bitcoin wallet | no |
 | `placeOrder` | a market or limit order between two Sequentia assets | yes |
 | `getOrders` | your resting orders and trades, and where each stands | no |
-| `cancelOrder` | says from when an order can be taken back; the daemon does not take one back itself (its refund key is in `maker.seed`) | — |
+| `cancelOrder` | takes back what is left of a resting order once its time has run out, signed from `maker.seed` | yes |
 | `lnChannels` | your Lightning channels, per asset: spendable and receivable | no |
 | `createInvoice` | an invoice on your node, for BTC or a Sequentia asset | yes |
 | `payInvoice` | pays an invoice from your node | yes |

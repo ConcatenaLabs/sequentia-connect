@@ -9,38 +9,78 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { amountToAtoms } from './rpc.mjs';
 import { market as makeMarket } from './market.mjs';
-import { Rejected } from './approve.mjs';
+import { Rejected, cleanTerminalText } from './approve.mjs';
 import { PROVIDER } from './server.mjs';
 import { ORDER_FEATURES } from '../vendor/market-plan.js';
 
 const SILENT_NO_SESSION = new Set(['getCapabilities', 'getNetwork', 'getWalletMode', 'getAccounts', 'connect']);
 const notConnected = () => Object.assign(new Error('this site is not connected; call connect first'), { code: 'no_session' });
-const isHex64 = (s) => /^[0-9a-f]{64}$/.test(String(s || ''));
+const isHex64 = (s) => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
+const SEQ_LN_CURRENCIES = new Set(['sqt', 'tsqt', 'sqrt']);
+const BTC_LN_CURRENCIES = new Set(['bc', 'tb', 'tbs', 'bcrt']);
+
+function parseCallerAsset(raw) {
+  if (raw == null || raw === '') return null;
+  if (typeof raw !== 'string' || (raw !== 'BTC' && !isHex64(raw))) {
+    throw new Error("asset must be 'BTC' or a 64-hex asset id");
+  }
+  return raw;
+}
+
+function bolt11PrefixChain(bolt11) {
+  const m = /^ln(tsqt|sqrt|sqt|bcrt|tbs|bc|tb)(?:\d+[munp]?)?1/i.exec(bolt11);
+  if (!m) return null;
+  return SEQ_LN_CURRENCIES.has(m[1].toLowerCase()) ? 'sequentia' : 'bitcoin';
+}
 
 // Asset names and precisions for the approval's words, from the registry the
 // configuration names (the testnet's /registry/index.minimal.json) and the node's labels.
-export function assetMeta({ registry, core }) {
+export function assetMeta({ registry, core } = {}) {
   let idx = {};
   let at = 0;
-  async function refresh() {
-    if (!registry || Date.now() - at < 300_000) return;
-    at = Date.now();
-    try { const r = await fetch(registry); if (r.ok) idx = await r.json(); } catch {}
-  }
+  let inflight = null;
   const labels = {};
+  let labelsLoaded = false;
   async function loadLabels() {
-    if (!core) return;
-    try { const l = await core.ncall('dumpassetlabels'); for (const [k, v] of Object.entries(l)) labels[v] = k; } catch {}
+    if (!core || labelsLoaded) return;
+    try {
+      const l = await core.ncall('dumpassetlabels');
+      for (const [k, v] of Object.entries(l || {})) labels[String(v).toLowerCase()] = k;
+      labelsLoaded = true;
+    } catch {}
   }
-  const ready = Promise.all([refresh(), loadLabels()]);
+  async function refresh() {
+    await loadLabels();
+    if (!registry || (at > 0 && Date.now() - at < 300_000)) return;
+    if (!inflight) {
+      inflight = (async () => {
+        try {
+          const r = await fetch(registry);
+          if (r.ok) { idx = await r.json(); at = Date.now(); }
+        } catch {}
+        finally { inflight = null; }
+      })();
+    }
+    await inflight;
+  }
+  const validPrec = (v) => Number.isInteger(v) && v >= 0 && v <= 18;
+  const ready = refresh();
   const meta = {
     ready,
-    ticker: (h) => (h === 'BTC' ? 'BTC' : (idx[h] && idx[h][1]) || labels[h] || h.slice(0, 8) + '…'),
-    precision: async (h) => { await refresh(); return h === 'BTC' ? 8 : (idx[h] && Number.isInteger(idx[h][3]) ? idx[h][3] : 8); },
-    precisionSync: (h) => (h === 'BTC' ? 8 : (idx[h] && Number.isInteger(idx[h][3]) ? idx[h][3] : 8)),
+    ticker: (h) => {
+      if (h === 'BTC') return 'BTC';
+      const key = String(h || '');
+      const raw = (idx[key] && idx[key][1]) || labels[key] || '';
+      const safe = cleanTerminalText(raw).trim().slice(0, 32);
+      return safe || (isHex64(key) ? key.slice(0, 8) + '…' : cleanTerminalText(key).trim() || 'unknown');
+    },
+    precision: async (h) => { await refresh(); return h === 'BTC' ? 8 : (idx[h] && validPrec(idx[h][3]) ? idx[h][3] : 8); },
+    precisionSync: (h) => (h === 'BTC' ? 8 : (idx[h] && validPrec(idx[h][3]) ? idx[h][3] : 8)),
     fmt: (h, atoms) => {
       const p = meta.precisionSync(h);
-      const a = BigInt(atoms); const u = 10n ** BigInt(p);
+      const a = BigInt(atoms);
+      if (p === 0) return a.toString();
+      const u = 10n ** BigInt(p);
       const i = a / u, f = (a % u).toString().padStart(p, '0').replace(/0+$/, '');
       return i.toString() + (f ? '.' + f : '');
     },
@@ -89,12 +129,12 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
   if (lightning.length) methods.push('lnChannels', 'createInvoice', 'payInvoice');
   if (leaves) methods.push('getLeafBalances', 'getLeafAddress', 'requestLeafReceive');
 
-  const lnFor = (asset) => {
-    const want = !asset || asset === 'BTC' ? 'bitcoin' : 'sequentia';
+  const lnOnChain = (want) => {
     const n = lightning.find((l) => l.chain === want);
     if (!n) throw new Error(want === 'bitcoin' ? 'no Lightning node on Bitcoin is configured here' : 'no SeqLN node is configured here');
     return n;
   };
+  const lnFor = (asset) => lnOnChain(!asset || asset === 'BTC' ? 'bitcoin' : 'sequentia');
   const lnAsset = (asset) => (!asset || asset === 'BTC' ? null : asset);
 
   const handlers = {
@@ -135,7 +175,7 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
 
     placeOrder: (p, ctx) => mkt.placeOrder(p, ctx, approver),
     getOrders: (p, ctx) => mkt.getOrders(ctx),
-    cancelOrder: (p, ctx) => mkt.cancelOrder(p, ctx),
+    cancelOrder: (p, ctx) => mkt.cancelOrder(p, ctx, approver),
 
     lnChannels: async () => {
       const channels = [];
@@ -150,34 +190,83 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
       return { deployed: lightning.length > 0, channels };
     },
     createInvoice: async (p, ctx) => {
-      const n = lnFor(p.asset);
-      const amount = BigInt(p.amount || 0);
+      const asset = parseCallerAsset(p && p.asset) || 'BTC';
+      const n = lnFor(asset);
+      const rawAmt = String((p && p.amount) ?? '').trim();
+      if (!/^-?\d+$/.test(rawAmt)) throw new Error('the amount must be a whole number of atoms');
+      const amount = BigInt(rawAmt);
       if (amount <= 0n) throw new Error('the amount must be more than zero');
-      const tk = p.asset && p.asset !== 'BTC' ? meta.ticker(p.asset) : 'BTC';
+      await meta.precision(asset);
+      const tk = meta.ticker(asset);
+      const memo = p && p.memo ? cleanTerminalText(p.memo).trim().slice(0, 120) : '';
       const ok = await approver.ask({ title: 'A site asks for an invoice to receive', origin: ctx.origin, lines: [
-        `Receive ${meta.fmt(p.asset || 'BTC', amount)} ${tk} over Lightning on your ${n.chain === 'bitcoin' ? 'Bitcoin' : 'SeqLN'} node`, ...(p.memo ? [`Memo: ${String(p.memo).slice(0, 120)}`] : []),
+        `Receive ${meta.fmt(asset, amount)} ${tk} over Lightning on your ${n.chain === 'bitcoin' ? 'Bitcoin' : 'SeqLN'} node`, ...(memo ? [`Memo: ${memo}`] : []),
       ] });
       if (!ok) throw new Rejected();
       const label = 'sequentia-connect-' + Date.now() + '-' + Math.random().toString(16).slice(2, 8);
-      const asset = lnAsset(p.asset);
-      const r = await n.callNamed('invoice', { amount_msat: (amount * 1000n).toString(), label, description: String(p.memo || 'sequentia-connect'), ...(asset ? { asset } : {}) });
+      const invAsset = lnAsset(asset);
+      const r = await n.callNamed('invoice', { amount_msat: (amount * 1000n).toString(), label, description: memo || 'sequentia-connect', ...(invAsset ? { asset: invAsset } : {}) });
       return { bolt11: r.bolt11, payment_hash: r.payment_hash };
     },
     payInvoice: async (p, ctx) => {
-      if (!/^ln/i.test(String(p.bolt11 || ''))) throw new Error('bolt11 must be a Lightning invoice');
-      const n = lnFor(p.asset);
-      const d = await n.call('decode', [p.bolt11]);
-      const amountMsat = d.amount_msat != null ? BigInt(String(d.amount_msat).replace(/msat$/, '')) : null;
-      if (amountMsat == null) throw new Error('this invoice names no amount; this connector pays only invoices that do');
-      const tk = p.asset && p.asset !== 'BTC' ? meta.ticker(p.asset) : 'BTC';
+      const bolt11 = typeof (p && p.bolt11) === 'string' ? p.bolt11.trim() : '';
+      if (!/^ln[a-z0-9]+$/i.test(bolt11)) throw new Error('bolt11 must be a Lightning invoice');
+      const askedAsset = parseCallerAsset(p && p.asset);
+      const prefixChain = bolt11PrefixChain(bolt11);
+      if (askedAsset === 'BTC' && prefixChain === 'sequentia') {
+        throw new Error('invoice asset mismatch: this invoice is on Sequentia, not BTC');
+      }
+      if (askedAsset && askedAsset !== 'BTC' && prefixChain === 'bitcoin') {
+        throw new Error(`invoice asset mismatch: this invoice is for BTC, not ${askedAsset}`);
+      }
+      const wantChain = prefixChain || (!askedAsset || askedAsset === 'BTC' ? 'bitcoin' : 'sequentia');
+      const n = lnOnChain(wantChain);
+      const d = await n.call('decode', [bolt11]);
+      if (!d || d.valid === false) {
+        throw new Error(cleanTerminalText((d && d.warning_network) || 'the Lightning node rejected this invoice as invalid'));
+      }
+      const cur = typeof d.currency === 'string' ? d.currency.toLowerCase() : null;
+      if (n.chain === 'sequentia' && cur && BTC_LN_CURRENCIES.has(cur)) {
+        throw new Error('invoice asset mismatch: this invoice is for BTC, not a Sequentia asset');
+      }
+      if (n.chain === 'bitcoin' && cur && SEQ_LN_CURRENCIES.has(cur)) {
+        throw new Error('invoice asset mismatch: this invoice is on Sequentia, not BTC');
+      }
+      let resolvedAsset;
+      if (n.chain === 'sequentia') {
+        const decodedAsset = typeof d.asset === 'string' ? d.asset.toLowerCase() : null;
+        if (!isHex64(decodedAsset)) throw new Error('this Sequentia invoice does not name a valid 64-hex asset id');
+        if (askedAsset && askedAsset !== decodedAsset) {
+          throw new Error(`invoice asset mismatch: the invoice is paid in ${decodedAsset}, not ${askedAsset}`);
+        }
+        resolvedAsset = decodedAsset;
+      } else {
+        if (d.asset != null && String(d.asset).toUpperCase() !== 'BTC') {
+          throw new Error('invoice asset mismatch: this invoice names a non-BTC asset on a Bitcoin node');
+        }
+        if (askedAsset && askedAsset !== 'BTC') {
+          throw new Error(`invoice asset mismatch: the invoice is paid in BTC, not ${askedAsset}`);
+        }
+        resolvedAsset = 'BTC';
+      }
+      const rawMsat = d.amount_msat != null ? String(d.amount_msat).replace(/msat$/, '').trim() : '';
+      const amountMsat = /^\d+$/.test(rawMsat) ? BigInt(rawMsat) : null;
+      if (amountMsat == null || amountMsat <= 0n) throw new Error('this invoice names no amount; this connector pays only invoices that do');
+      await meta.precision(resolvedAsset);
+      const tk = meta.ticker(resolvedAsset);
+      const atoms = amountMsat / 1000n, subMsat = amountMsat % 1000n;
+      const shownAmt = subMsat === 0n ? meta.fmt(resolvedAsset, atoms) : `${meta.fmt(resolvedAsset, atoms)} (+${subMsat} msat)`;
+      const payee = cleanTerminalText(d.payee || '').trim() || 'unknown';
+      const desc = cleanTerminalText(d.description || '').trim().slice(0, 120) || '(no description)';
+      const payHash = cleanTerminalText(d.payment_hash || '').trim() || 'unknown';
       const ok = await approver.ask({ title: 'A site asks to pay an invoice', origin: ctx.origin, lines: [
-        `Pay ${meta.fmt(p.asset || 'BTC', amountMsat / 1000n)} ${tk} over Lightning from your ${n.chain === 'bitcoin' ? 'Bitcoin' : 'SeqLN'} node`,
-        `To: ${d.payee || 'unknown'}`, `For: ${String(d.description || '').slice(0, 120) || '(no description)'}`, `Payment hash: ${d.payment_hash}`,
+        `Pay ${shownAmt} ${tk} over Lightning from your ${n.chain === 'bitcoin' ? 'Bitcoin' : 'SeqLN'} node`,
+        `To: ${payee}`, `For: ${desc}`, `Payment hash: ${payHash}`,
       ] });
       if (!ok) throw new Rejected();
-      const asset = lnAsset(p.asset);
-      const r = await n.callNamed('pay', { bolt11: p.bolt11, ...(asset ? { asset } : {}) });
-      if (r.status !== 'complete') throw new Error('the payment did not complete: ' + (r.status || 'unknown'));
+      const payAsset = lnAsset(resolvedAsset);
+      const r = await n.callNamed('pay', { bolt11, ...(payAsset ? { asset: payAsset } : {}) });
+      if (r.status !== 'complete') throw new Error('the payment did not complete: ' + cleanTerminalText(r.status || 'unknown'));
       return { paid: true, preimage: r.payment_preimage };
     },
 
