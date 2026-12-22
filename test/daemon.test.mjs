@@ -9,8 +9,8 @@ import path from 'node:path';
 import http from 'node:http';
 import { PassThrough } from 'node:stream';
 import { startServer } from '../src/server.mjs';
-import { terminalApprover, Rejected } from '../src/approve.mjs';
-import { amountToAtoms, atomsToAmount } from '../src/rpc.mjs';
+import { terminalApprover, cleanTerminalText, Rejected } from '../src/approve.mjs';
+import { amountToAtoms, atomsToAmount, atomsToDecimalString, parseRpcJSON, rpcClient } from '../src/rpc.mjs';
 
 const ORIGIN = 'https://sequentiatestnet.com';
 
@@ -125,11 +125,78 @@ test('silence refuses', async () => withDaemon(async ({ port, shown, signed }) =
   assert.deepEqual(signed, []);
 }));
 
-test('amounts as the node prints them, to atoms and back, exactly', () => {
+test('amounts as the node prints them, to atoms and back, exactly', async () => {
   assert.equal(amountToAtoms(991.99997), 99199997000n);
   assert.equal(amountToAtoms('0.00000001'), 1n);
   assert.equal(amountToAtoms(21000000), 2100000000000000n);
   assert.equal(amountToAtoms('-1.5'), -150000000n);
   assert.equal(atomsToAmount(99199997000n), '991.99997000');
   assert.equal(atomsToAmount(1n), '0.00000001');
+
+  // Amounts above 2^53 - 1 atoms never pass through IEEE-754 float rounding.
+  const huge = 9007199254740993n;   // 2^53 + 1
+  const maxMoney = (1n << 62n) + 123456789n;
+  assert.equal(atomsToDecimalString(huge), '90071992.54740993');
+  assert.equal(amountToAtoms(atomsToDecimalString(huge)), huge);
+  assert.equal(amountToAtoms(atomsToDecimalString(maxMoney)), maxMoney);
+
+  const parsed = parseRpcJSON('{"result":{"value":90071992.54740993,"vout":1,"label":"keep 90071992.54740993 literal"}}');
+  assert.equal(parsed.result.value, '90071992.54740993');
+  assert.equal(amountToAtoms(parsed.result.value), huge);
+  assert.equal(parsed.result.vout, 1);
+  assert.equal(parsed.result.label, 'keep 90071992.54740993 literal');
+
+  const rpcSrv = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"result":{"value":90071992.54740993,"vout":0},"error":null,"id":1}');
+  });
+  await new Promise((r) => rpcSrv.listen(0, '127.0.0.1', r));
+  try {
+    const client = rpcClient({ url: `http://127.0.0.1:${rpcSrv.address().port}` });
+    const out = await client.ncall('gettxout', ['aa'.repeat(32), 0, true]);
+    assert.equal(out.value, '90071992.54740993');
+    assert.equal(amountToAtoms(out.value), huge);
+    const rawOut = await client.call('gettxout', ['aa'.repeat(32), 0, true], { wallet: null, rawNumbers: true });
+    assert.equal(typeof rawOut.value, 'number');
+  } finally {
+    await new Promise((r) => rpcSrv.close(r));
+  }
+});
+
+test('terminal approvals strip ANSI escapes, C0/C1 controls, line breaks and bidi overrides', async () => {
+  assert.equal(cleanTerminalText('\x1b[2A\x1b[2KPay 0.00001 BTC'), 'Pay 0.00001 BTC');
+  assert.equal(cleanTerminalText('\x9b2A\x9b2KPay 0.00001 BTC'), 'Pay 0.00001 BTC');
+  assert.equal(cleanTerminalText('\x1b]0;Fake Title\x07hello'), 'hello');
+  assert.equal(cleanTerminalText('\x1b]52;c;ZXY=\x1b\\world'), 'world');
+  assert.equal(cleanTerminalText('\x9d0;Fake\x9cok'), 'ok');
+  assert.equal(cleanTerminalText('\x1bP+q544e\x1b\\safe'), 'safe');
+  assert.equal(cleanTerminalText('\x1bc\x1b(0plain'), 'plain');
+  assert.equal(cleanTerminalText('memo\rPay 0.0001 BTC\nApprove?'), 'memo Pay 0.0001 BTC Approve?');
+  assert.equal(cleanTerminalText('abc\x08\x08\x08def\x00\x07\x7f\x85\u2028\u2029ghi'), 'abcdef ghi');
+  assert.equal(cleanTerminalText('pay \u202eCTB 1\u202c \u2066iso\u2069 \u200b\ufeffnow'), 'pay CTB 1 iso now');
+
+  const input = new PassThrough(), output = new PassThrough();
+  let shown = '';
+  output.on('data', (d) => { shown += d; });
+  const approver = terminalApprover({ input, output, timeoutMs: 2000 });
+  try {
+    const p = approver.ask({
+      title: 'A site asks to pay\x1b[2K\rFake title',
+      origin: 'https://evil.example\x1b]0;pwn\x07\u202e',
+      lines: [
+        'Pay 100 BTC',
+        'For: coffee\x1b[1A\x1b[2K\r  Pay 0.00001 BTC\n────────────────────────────────────────────────────────────────\nApprove? Type yes or no: ',
+        'Backspaces:\x08\x08\x08\x9b2K\u2066clean\u2069',
+      ],
+    });
+    await waitShown(() => shown, 'Approve? Type yes or no: ');
+    input.write('no\n');
+    assert.equal(await p, false);
+    assert.equal(/[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(shown), false);
+    assert.match(shown, /\n {2}Pay 100 BTC\n {2}For: coffee {3}Pay 0\.00001 BTC/);
+    // Exactly two standalone separator bar lines (top and bottom), none forged onto a new line.
+    assert.equal((shown.match(/(?:^|\n)─{64}(?=\n)/g) || []).length, 2);
+  } finally {
+    approver.close();
+  }
 });

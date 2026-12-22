@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { rpcClient } from '../src/rpc.mjs';
-import { terminalApprover } from '../src/approve.mjs';
+import { terminalApprover, cleanTerminalText } from '../src/approve.mjs';
 import { startServer } from '../src/server.mjs';
 import { makeStack } from '../src/stack.mjs';
 import { lightningNode, leafWallet } from '../src/tools.mjs';
@@ -28,7 +28,7 @@ let cfg;
 try { cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8')); }
 catch (e) { console.error(`sequentia-connect: cannot read the configuration ${cfgFile}: ${e.message}`); process.exit(1); }
 
-const log = (m) => console.error(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
+const log = (m) => console.error(`[${new Date().toISOString().slice(11, 19)}] ${cleanTerminalText(m)}`);
 const core = cfg.core ? rpcClient(cfg.core) : null;
 const bitcoin = cfg.bitcoin ? rpcClient(cfg.bitcoin) : null;
 const lightning = (cfg.lightning || []).map(lightningNode);

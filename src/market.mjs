@@ -16,11 +16,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { planTrade, restTerms, orderProgress, readOrderOptions, withMinFill, worstPrice, fallThrough, MAX_ORDERS_PER_TRADE } from '../vendor/market-plan.js';
-import { planPlaceOrder, postExisting } from '../vendor/covenant-order.js';
-import { orderExpiryTime, lockState } from '../vendor/covenant-flow.js';
-import { secp256k1, schnorr } from '../vendor/btc.js';
+import { planPlaceOrder, postExisting, planRefund } from '../vendor/covenant-order.js';
+import { orderExpiryTime, isTimeLock, lockState } from '../vendor/covenant-flow.js';
+import { leafHash, serializeExplicitTx, verifyAgainstSPK, bytesToHex, hexToBytes } from '../vendor/covenant.js';
+import { secp256k1, schnorr, sha256 } from '../vendor/btc.js';
 import * as seqob from '../vendor/seqob.js';
-import { amountToAtoms, atomsToAmount } from './rpc.mjs';
+import { amountToAtoms, atomsToDecimalString } from './rpc.mjs';
 import { run } from './tools.mjs';
 import { Rejected } from './approve.mjs';
 
@@ -33,6 +34,92 @@ const ceilDiv = (a, b) => (a + b - 1n) / b;
 const hex = (b) => Buffer.from(b).toString('hex');
 const rev = (h) => String(h).match(/../g).reverse().join('');
 const isHex64 = (s) => /^[0-9a-f]{64}$/.test(String(s || ''));
+
+function concatBytes(...arrs) {
+  let n = 0; for (const a of arrs) n += a.length;
+  const out = new Uint8Array(n);
+  let o = 0; for (const a of arrs) { out.set(a, o); o += a.length; }
+  return out;
+}
+function compactSize(n) {
+  if (n < 0xfd) return Uint8Array.of(n);
+  if (n <= 0xffff) return Uint8Array.of(0xfd, n & 0xff, (n >> 8) & 0xff);
+  if (n <= 0xffffffff) return Uint8Array.of(0xfe, n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, (n >> 24) & 0xff);
+  const b = new Uint8Array(9); b[0] = 0xff; let v = BigInt(n);
+  for (let i = 1; i < 9; i++) { b[i] = Number(v & 0xffn); v >>= 8n; }
+  return b;
+}
+const serVarBytes = (b) => concatBytes(compactSize(b.length), b);
+const u32le = (n) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n >>> 0, true); return b; };
+function explicitValue(atoms) {
+  const x = BigInt(atoms);
+  if (x < 0n || x >= (1n << 63n)) throw new Error('value out of range');
+  const v = new Uint8Array(9); v[0] = 1;
+  let rem = x;
+  for (let j = 8; j >= 1; j--) { v[j] = Number(rem & 0xffn); rem >>= 8n; }
+  return v;
+}
+const serExplicitOut = (o) => concatBytes(Uint8Array.of(1), o.asset, explicitValue(o.value), Uint8Array.of(0), serVarBytes(o.script));
+const TAP_SIGHASH_TAG = sha256(new TextEncoder().encode('TapSighash/elements'));
+
+// Builds and signs the single-input Elements Tapscript REFUND transaction reclaiming
+// an expired resting-order covenant UTXO back to `destSpkHex`, paying `feeAtoms` in
+// the locked asset itself.
+export function buildRefundTx({ order, txid, vout, lockedAtoms, feeAtoms, destSpkHex, genesisHex, refundPriv }) {
+  const locked = big(lockedAtoms), fee = big(feeAtoms);
+  const txidNorm = String(txid || '').toLowerCase();
+  const genesisNorm = String(genesisHex || '').toLowerCase();
+  if (!isHex64(txidNorm)) throw new Error('refund txid must be 64-hex');
+  if (!Number.isInteger(vout) || vout < 0 || (vout & ~0x3fffffff) !== 0) throw new Error('invalid refund vout');
+  if (!isHex64(genesisNorm)) throw new Error('genesis block hash must be 64-hex');
+  if (fee <= 0n || locked <= fee) throw new Error('what is left of this order is worth less than the fee to take it back');
+  const destScript = hexToBytes(String(destSpkHex || '').toLowerCase());
+  if (!destScript.length) throw new Error('refund destination script cannot be empty');
+  const recipe = planRefund(order, { txid: txidNorm, vout, locked });
+  const spkBytes = hexToBytes(recipe.covenantSpkHex);
+  const assetWire = hexToBytes(recipe.covenantAsset);
+  if (assetWire.length !== 32) throw new Error('covenant asset must be 32 bytes');
+  const lockTime = recipe.expiryLocktime >>> 0;
+  const sequence = 0xfffffffe;
+  const outs = [
+    { asset: assetWire, value: locked - fee, script: destScript },
+    { asset: assetWire, value: fee, script: new Uint8Array(0) },
+  ];
+  const gen = hexToBytes(genesisNorm).reverse();
+  const ss = concatBytes(
+    gen, gen,
+    Uint8Array.of(0x00),
+    u32le(2),
+    u32le(lockTime),
+    sha256(Uint8Array.of(0x00)),
+    sha256(concatBytes(hexToBytes(txidNorm).reverse(), u32le(vout))),
+    sha256(concatBytes(Uint8Array.of(1), assetWire, explicitValue(locked))),
+    sha256(serVarBytes(spkBytes)),
+    sha256(u32le(sequence)),
+    sha256(Uint8Array.of(0x00)),
+    sha256(Uint8Array.of(0x00, 0x00)),
+    sha256(concatBytes(...outs.map(serExplicitOut))),
+    sha256(new Uint8Array(2 * outs.length)),
+    Uint8Array.of(0x02),
+    u32le(0),
+    leafHash(recipe.tap.refundLeaf),
+    Uint8Array.of(0x00),
+    u32le(0xffffffff),
+  );
+  const sighash = sha256(concatBytes(TAP_SIGHASH_TAG, TAP_SIGHASH_TAG, ss));
+  const priv = Uint8Array.from(refundPriv);
+  const pubX = schnorr.getPublicKey(priv);
+  if (bytesToHex(pubX) !== recipe.makerX) throw new Error('refund key does not match the order\'s refund pubkey');
+  const sig = schnorr.sign(sighash, priv);
+  if (!schnorr.verify(sig, sighash, pubX)) throw new Error('refund signature verification failed');
+  const witness = [sig, recipe.tap.refundLeaf, recipe.tap.refundControlBlock];
+  const { full, base } = serializeExplicitTx(2, [{ txid: txidNorm, vout, sequence, witness }], outs, lockTime);
+  return {
+    rawHex: bytesToHex(full),
+    txid: bytesToHex(sha256(sha256(base)).reverse()),
+    sighash: bytesToHex(sighash),
+  };
+}
 
 export function market({ core, relay, seqobCli, datadir, meta, log = () => {} }) {
   const file = path.join(datadir, 'orders.json');
@@ -54,11 +141,13 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
 
   async function feeIn(asset, vsize) {
     const rates = await core.ncall('getfeeexchangerates');
-    const rate = rates[asset];
-    if (!(Number(rate) > 0)) throw new Error('the network takes no fees in ' + meta.ticker(asset) + ' right now, and a trade pays its fees in the asset it gives');
+    const rate = rates && rates[asset];
+    let rateAtoms = 0n;
+    try { if (rate != null) rateAtoms = BigInt(rate); } catch {}
+    if (rateAtoms <= 0n) throw new Error('the network takes no fees in ' + meta.ticker(asset) + ' right now, and a trade pays its fees in the asset it gives');
     let floor = REF_FEERATE_KVB;
     try { const ni = await core.ncall('getnetworkinfo'); const f = amountToAtoms(ni.relayfee); if (f > floor) floor = f; } catch {}
-    return ceilDiv(ceilDiv(floor * vsize, 1000n) * 100000000n, BigInt(rate));
+    return ceilDiv(ceilDiv(floor * vsize, 1000n) * 100000000n, rateAtoms);
   }
 
   // The orders of one market, each at what it can be filled for now.
@@ -81,9 +170,12 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
     return u.filter((x) => x.spendable !== false && (!x.amountblinder || /^0+$/.test(x.amountblinder))).reduce((s, x) => s + amountToAtoms(x.amount), 0n);
   }
 
-  async function tipMedianTime() {
+  async function chainTip() {
     const c = await core.ncall('getblockchaininfo');
-    return Number(c.mediantime);
+    return { height: Number(c.blocks) || 0, medianTime: Number(c.mediantime) || 0 };
+  }
+  async function tipMedianTime() {
+    return (await chainTip()).medianTime;
   }
 
   // A one-use RPC door for the taker: a random user and password on a loopback port,
@@ -106,7 +198,7 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
         if (!TAKER_METHODS.has(b.method)) return { result: null, error: { code: -32601, message: 'refused by sequentia-connect: ' + b.method }, id: b.id };
         seen.add(b.method);
         const onWallet = /^\/wallet\//.test(req.url);
-        try { return { result: await core.call(b.method, b.params || [], { wallet: onWallet ? core.wallet : null }), error: null, id: b.id }; }
+        try { return { result: await core.call(b.method, b.params || [], { wallet: onWallet ? core.wallet : null, rawNumbers: true }), error: null, id: b.id }; }
         catch (e) { return { result: null, error: { code: e.code ?? -1, message: e.message }, id: b.id }; }
       };
       const out = Array.isArray(body) ? await Promise.all(body.map(one)) : await one(body);
@@ -144,7 +236,7 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
     if (amount <= 0n) throw new Error('the amount must be more than zero');
     const price = type === 'limit' ? big(params.price) : null;
     if (type === 'limit' && !(price > 0n)) throw new Error('a limit order needs its price');
-    const bp = await meta.precision(base);
+    const [bp] = await Promise.all([meta.precision(base), meta.precision(quote)]);
     const offers = await offersOf(base, quote);
     const plan = planTrade({ offers, base, quote, side, amount, price, basePrecision: bp, nowSec: Math.floor(Date.now() / 1000) });
     if (type === 'market' && !plan.slices.length) throw new Error('nothing on the book can be traded at this market right now');
@@ -209,9 +301,19 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
       offer_id: id, maker_pubkey: hex(secp256k1.getPublicKey(offerPriv, true)), txid: null, vout: null,
     };
     st.orders.push(rec); save(st);
-    const txid = await core.call('sendtoaddress', {
-      address, amount: Number(atomsToAmount(rest.sellAtoms)), assetlabel: rest.sell, fee_asset_label: rest.sell, replaceable: false, avoid_reuse: false,
-    });
+    let txid;
+    try {
+      txid = await core.call('sendtoaddress', {
+        address, amount: atomsToDecimalString(rest.sellAtoms), assetlabel: rest.sell, fee_asset_label: rest.sell, replaceable: false, avoid_reuse: false,
+      });
+    } catch (e) {
+      if (e && e.code != null) {
+        const sErr = load();
+        sErr.orders = sErr.orders.filter((o) => o.id !== id || o.txid != null);
+        save(sErr);
+      }
+      throw e;
+    }
     const tx = await core.wcall('getrawtransaction', [txid, true]).catch(() => null) || await core.ncall('getrawtransaction', [txid, true]);
     const vout = tx.vout.findIndex((o) => o.scriptPubKey && o.scriptPubKey.hex === plan.spkHex);
     if (vout < 0) throw new Error('the funding transaction ' + txid + ' pays no output to the order');
@@ -236,8 +338,10 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
           nowUnix: now, ttlSecs: Math.max(60, Math.min(7 * 86400 - 60, rec.expiry - now - 60)),
         }, {
           fetchOutput: async (txid, vout) => {
-            const t = await core.ncall('getrawtransaction', [txid, true]);
-            const o = t.vout[vout];
+            const t = await (tx.blockhash ? core.ncall('getrawtransaction', [txid, true, tx.blockhash]) : Promise.reject())
+              .catch(() => core.wcall('getrawtransaction', [txid, true]))
+              .catch(() => core.ncall('getrawtransaction', [txid, true]));
+            const o = t && t.vout && t.vout[vout];
             return o ? { scriptPubKey: o.scriptPubKey.hex, asset: o.asset ?? null, value: o.value != null ? amountToAtoms(o.value).toString() : null } : null;
           },
           postCovenantOffer: (offer) => seqob.postCovenantOffer(offer, keyOf('offer', rec.id)),
@@ -256,6 +360,10 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
 
   async function fillsOf(a, b) {
     try { const j = await relayGet(`/v1/market/${a}/${b}/fills?limit=500`); return (j && j.fills) || []; } catch { return []; }
+  }
+  async function pairFills(a, b) {
+    const [ab, ba] = await Promise.all([fillsOf(a, b), a === b ? Promise.resolve([]) : fillsOf(b, a)]);
+    return ab.concat(ba);
   }
 
   return {
@@ -314,27 +422,32 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
     async getOrders(ctx) {
       await progress().catch(() => {});
       const st = load();
-      const median = await tipMedianTime().catch(() => Math.floor(Date.now() / 1000));
+      const tip = await chainTip().catch(() => ({ height: 0, medianTime: 0 }));
       const orders = [];
       for (const rec of st.orders.filter((o) => o.origin === ctx.origin)) {
-        const fills = await fillsOf(rec.sell, rec.want);
+        const fills = rec.txid ? await pairFills(rec.sell, rec.want) : [];
         const pr = orderProgress(rec, fills);
-        const lock = lockState(rec.expiry, { medianTime: median });
+        const lock = lockState(rec.expiry, tip);
         const baseOf = (sellAtoms) => (rec.side === 'sell' ? sellAtoms : ceilDiv(sellAtoms * big(rec.rate_num), big(rec.rate_den)));
-        const state = rec.withdrawn_txid ? 'withdrawn' : !rec.posted_at ? 'placing' : pr.holds === 0n ? (pr.final ? 'filled' : 'filling') : pr.filled > 0n ? 'open' : 'open';
+        const state = rec.withdrawn_txid ? 'withdrawn' : (!rec.txid || !rec.posted_at) ? 'placing' : pr.holds === 0n ? (pr.final ? 'filled' : 'filling') : 'open';
+        const canTakeBack = !rec.withdrawn_txid && pr.holds > 0n && !!rec.txid && rec.vout != null && lock.known && lock.open;
         orders.push({
           order: rec.id, market: rec.market, side: rec.side, price: rec.price, at: rec.at, amount: rec.base_amount,
           filled: (rec.side === 'sell' ? pr.filled : baseOf(pr.filled) > big(rec.base_amount) ? big(rec.base_amount) : baseOf(pr.filled)).toString(),
           holds: pr.holds.toString(), sell: rec.sell, state, settled: pr.final,
-          take_back_from: rec.expiry, take_back_from_text: new Date(rec.expiry * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
-          can_take_back: false, fills: pr.fills, note: rec.post_error || (lock && lock.locked === false ? 'its time has run out' : null),
+          take_back_from: rec.expiry,
+          take_back_from_text: isTimeLock(rec.expiry) ? new Date(rec.expiry * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'block ' + rec.expiry,
+          can_take_back: canTakeBack,
+          withdrawn_txid: rec.withdrawn_txid || null,
+          fills: pr.fills,
+          note: rec.post_error || (canTakeBack ? 'its time has run out' : null),
         });
       }
       const trades = [];
       for (const t of st.trades.filter((x) => x.origin === ctx.origin)) {
         const fills = [];
         for (const f of t.fills) {
-          const recs = (await fillsOf(t.market.base, t.market.quote)).concat(await fillsOf(t.market.quote, t.market.base)).filter((x) => x.txid === f.txid);
+          const recs = (await pairFills(t.market.base, t.market.quote)).filter((x) => x.txid === f.txid);
           const last = recs[recs.length - 1];
           fills.push({ ...f, state: last && last.state === 'final' ? 'settled' : 'sent' });
         }
@@ -344,16 +457,102 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
       return { orders, trades };
     },
 
-    async cancelOrder(params, ctx) {
+    async cancelOrder(params, ctx, approver) {
       const st = load();
       const rec = st.orders.find((o) => o.id === (params && params.order) && o.origin === ctx.origin);
       if (!rec) throw new Error('no such order of this site');
       if (rec.withdrawn_txid) throw new Error('this order was taken back already');
-      const median = await tipMedianTime();
-      if (median < rec.expiry) {
-        throw new Error('this order can be taken back from ' + new Date(rec.expiry * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC; until then it stays on the book for anyone to fill at your price');
+      if (!rec.txid || rec.vout == null) throw new Error('this order is still being placed');
+      const tip = await chainTip();
+      const lock = lockState(rec.expiry, tip);
+      if (!lock.open) {
+        const when = isTimeLock(rec.expiry)
+          ? new Date(rec.expiry * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+          : 'block ' + rec.expiry;
+        throw new Error('this order can be taken back from ' + when + '; until then it stays on the book for anyone to fill at your price');
       }
-      throw new Error('taking an order back is not served by this connector yet: its refund key is in ' + path.join(datadir, 'maker.seed') + ' (order ' + rec.id + ')');
+      let fills = [];
+      try { fills = await pairFills(rec.sell, rec.want); } catch {}
+      const pr = orderProgress(rec, fills);
+      let utxoTxid = null, utxoVout = null, txo = null;
+      if (pr.restsAt && pr.holds > 0n) {
+        const [t, v] = pr.restsAt.split(':');
+        const found = await core.ncall('gettxout', [t, Number(v), true]);
+        if (found) { utxoTxid = t; utxoVout = Number(v); txo = found; }
+      }
+      if (!txo && rec.spk) {
+        try {
+          const scan = await core.ncall('scantxoutset', ['start', ['raw(' + String(rec.spk).toLowerCase() + ')']]);
+          const unspents = (scan && Array.isArray(scan.unspents) ? scan.unspents : [])
+            .filter((u) => u && u.txid && u.vout != null && String(u.asset || '').toLowerCase() === String(rec.sell).toLowerCase() && u.amount != null);
+          if (unspents.length > 0) {
+            unspents.sort((a, b) => {
+              const aa = amountToAtoms(a.amount), bb = amountToAtoms(b.amount);
+              return bb > aa ? 1 : (bb < aa ? -1 : 0);
+            });
+            const best = unspents[0];
+            const found = await core.ncall('gettxout', [best.txid, Number(best.vout), true]);
+            if (found) { utxoTxid = best.txid; utxoVout = Number(best.vout); txo = found; }
+          }
+        } catch {}
+      }
+      if (!txo) throw new Error('nothing is left of this order to take back');
+      const outpointRef = `${utxoTxid}:${utxoVout}`;
+      const spkHex = txo.scriptPubKey && txo.scriptPubKey.hex;
+      if (!spkHex || spkHex.toLowerCase() !== String(rec.spk || '').toLowerCase()) {
+        throw new Error('the output at ' + outpointRef + ' does not match the order\'s covenant script');
+      }
+      if (!txo.asset || String(txo.asset).toLowerCase() !== String(rec.sell).toLowerCase() || txo.value == null) {
+        throw new Error('the output at ' + outpointRef + ' does not hold the order\'s asset in the clear');
+      }
+      const lockedAtoms = amountToAtoms(txo.value);
+      if (lockedAtoms <= 0n) throw new Error('nothing is left of this order to take back');
+      const fee = await feeIn(rec.sell, FUND_VSIZE);
+      if (lockedAtoms <= fee) throw new Error('what is left of this order is worth less than the fee to take it back');
+      await meta.precision(rec.sell);
+      const refundPriv = keyOf('refund', rec.id);
+      const makerX = hex(schnorr.getPublicKey(refundPriv));
+      if (makerX !== String(rec.maker_x || '').toLowerCase()) {
+        throw new Error('maker.seed does not match the refund key of order ' + rec.id);
+      }
+      const order = {
+        assetA: rev(rec.sell), assetB: rev(rec.want),
+        rateNum: big(rec.rate_num), rateDen: big(rec.rate_den), minLot: big(rec.min_lot),
+        expiryLocktime: rec.expiry, makerProg: rec.maker_prog, makerVer: 1, makerX,
+      };
+      verifyAgainstSPK(order, spkHex);
+      let destSpkHex = isHex64(rec.maker_prog) ? '5120' + rec.maker_prog : null;
+      if (!destSpkHex) {
+        const addr = rec.credit_address || await core.wcall('getnewaddress', ['sequentia-connect refund', 'bech32m']);
+        const info = await core.wcall('getaddressinfo', [addr]);
+        destSpkHex = info && info.scriptPubKey;
+      }
+      if (!destSpkHex) throw new Error('the Core wallet gave no destination script for the refund');
+      if (approver) {
+        const ok = await approver.ask({
+          title: 'A site asks to take back an expired order',
+          origin: ctx.origin,
+          lines: [
+            `Take back ${meta.fmt(rec.sell, lockedAtoms)} ${meta.ticker(rec.sell)} from order ${rec.id}`,
+            `  You get back: ${meta.fmt(rec.sell, lockedAtoms - fee)} ${meta.ticker(rec.sell)}`,
+            `  Fee:          ${meta.fmt(rec.sell, fee)} ${meta.ticker(rec.sell)}`,
+          ],
+        });
+        if (!ok) throw new Rejected();
+      }
+      const genesisHex = await core.ncall('getblockhash', [0]);
+      const built = buildRefundTx({
+        order, txid: utxoTxid, vout: utxoVout, lockedAtoms, feeAtoms: fee,
+        destSpkHex, genesisHex, refundPriv,
+      });
+      const refundTxid = await core.ncall('sendrawtransaction', [built.rawHex]);
+      const s2 = load();
+      const r2 = s2.orders.find((o) => o.id === rec.id);
+      if (r2) Object.assign(r2, { withdrawn_txid: refundTxid, withdrawn_at: Date.now() });
+      save(s2);
+      try { seqob.setSeqobBase(relay); await seqob.signAndCancel(rec.offer_id, keyOf('offer', rec.id)); } catch {}
+      log(`took back order ${rec.id} at ${utxoTxid}:${utxoVout} -> ${refundTxid}`);
+      return { order: rec.id, txid: refundTxid };
     },
   };
 }
