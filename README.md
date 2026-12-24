@@ -24,6 +24,7 @@ sees them.
 | `getCapabilities`, `getNetwork`, `getWalletMode` | who it is, which chain, which mode | no |
 | `connect` | gives the site your Sequentia address (and your BTC address when a Bitcoin wallet is configured) and a session | yes, once per site |
 | `getAccounts`, `getBalances`, `getAddress` | your addresses; every asset your Core wallet holds, each in its own atoms; BTC from your Bitcoin wallet | no |
+| `getStakerPublicKey` | your wallet's primary staking public key (66-hex compressed, or `null` when none) | no |
 | `getDelegationState` | your wallet's staking delegation status, staked weight and liquid native balance | no |
 | `delegateToPool` | delegates your stake weight to a pool signer (join or move) | yes |
 | `undelegatePool` | reclaims your delegation record and stops delegating | yes |
@@ -64,9 +65,12 @@ keep a wallet backup.
 
 **Staking.** When a Sequentia Core wallet is configured, `getDelegationState` reads its
 delegation records (`listdelegations`) and liquid native balance (`getbalances`).
-`delegateToPool`, `undelegatePool` and `claimPoolRewards` each show the target pool and
-action in the terminal and wait for your `yes` before calling Core's `delegatestake`,
-`undelegatestake` or `claimpoolrewards` RPC. Your staked coins are never moved by
+`delegateToPool` and `undelegatePool` dry-run the transaction via Core's `buildonly`
+first so the terminal prompt shows the exact delegation record amount, any separate
+authorization payment, returned amount and network fees before waiting for your `yes`;
+on approval Core broadcasts those exact bytes via `sendbuilt` (and drops the build via
+`dropbuilt` on refusal or state change). `claimPoolRewards` likewise prompts in the
+terminal before calling `claimpoolrewards`. Your staked coins are never moved by
 delegating or leaving; leaving forfeits any unclaimed proportional share of the pool's
 pending reward pot, so claim first if eligible.
 
