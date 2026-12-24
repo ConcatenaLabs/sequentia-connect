@@ -87,9 +87,9 @@ export function startServer({ port, origins, stack, datadir, version, log = () =
       try {
         const chunks = [];
         let size = 0;
-        for await (const c of req) { size += c.length; if (size > 64 * 1024) throw new Error('too large'); chunks.push(c); }
+        for await (const c of req) { size += c.length; if (size > 512 * 1024) throw new Error('too large'); chunks.push(c); }
         body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      } catch { return send(400, { error: 'the request is not JSON of at most 64 KiB' }, cors); }
+      } catch { return send(400, { error: 'the request is not JSON of at most 512 KiB' }, cors); }
       const method = String(body.method || '');
       const params = body.params && typeof body.params === 'object' ? body.params : {};
       const ctx = {

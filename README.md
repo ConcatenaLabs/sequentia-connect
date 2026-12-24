@@ -24,6 +24,10 @@ sees them.
 | `getCapabilities`, `getNetwork`, `getWalletMode` | who it is, which chain, which mode | no |
 | `connect` | gives the site your Sequentia address (and your BTC address when a Bitcoin wallet is configured) and a session | yes, once per site |
 | `getAccounts`, `getBalances`, `getAddress` | your addresses; every asset your Core wallet holds, each in its own atoms; BTC from your Bitcoin wallet | no |
+| `signMessage` | signs a single-line message with the connected account key via Core's `signmessage` | yes |
+| `getUtxos` | your Core wallet's spendable unspent outputs, optionally filtered to one asset | no |
+| `signPset` | signs your Core wallet's inputs in a site-built PSET without finalizing or broadcasting | yes |
+| `broadcast` | finalizes a signed PSET or relays a raw hex transaction via Core's `sendrawtransaction` | no |
 | `getStakerPublicKey` | your wallet's primary staking public key (66-hex compressed, or `null` when none) | no |
 | `getDelegationState` | your wallet's staking delegation status, staked weight and liquid native balance | no |
 | `delegateToPool` | delegates your stake weight to a pool signer (join or move) | yes |
@@ -62,6 +66,23 @@ fill, and a take-back time from an hour to a week (a day without one). The key
 that signs an order's listing and the key that alone can take it back after its
 time are drawn from `maker.seed` in the daemon's directory; keep that file as you
 keep a wallet backup.
+
+**Message signing and site-built transactions.** When a Sequentia Core wallet is
+configured, `signMessage` validates that the message is one line of printable text of
+at most 1,000 characters, shows the requesting site, the connected address and the
+exact message in the terminal, and calls Core's `signmessage` against the P2PKH form
+of that account key, returning `{ address, signature }`. For sites that compose
+transactions themselves (such as Pignus), `getUtxos` returns the wallet's spendable
+unspent outputs with their asset, atom value, script, address, height and whether each
+coin is explicit (`explicit`), without exposing blinding factors or descriptors.
+`signPset` decodes the PSET via Core, cross-checks every wallet input against Core's
+own `listunspent` records, enforces the provider sighash policy (`allowSighash`), shows
+the coins spent, external outputs, change returning to the wallet, net balance change
+and network fee in the terminal, signs only on approval via `walletprocesspsbt`
+(unfinalized and without BIP32 derivations), and verifies that no unapproved input
+gained a signature before returning `{ pset }`. `broadcast` finalizes a signed PSET
+(`finalizepsbt`) or relays raw transaction hex (`sendrawtransaction`) on Sequentia (or
+on Bitcoin when `chain: 'bitcoin'` is configured).
 
 **Staking.** When a Sequentia Core wallet is configured, `getDelegationState` reads its
 delegation records (`listdelegations`) and liquid native balance (`getbalances`).

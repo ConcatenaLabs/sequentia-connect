@@ -7,19 +7,53 @@
 // the owner in the terminal first (approve.mjs) and does nothing on any answer but yes.
 import fs from 'node:fs';
 import path from 'node:path';
-import { secp256k1 } from '../vendor/btc.js';
-import { hexToBytes } from '../vendor/covenant.js';
+import { secp256k1, btc } from '../vendor/btc.js';
+import { hexToBytes, bytesToHex } from '../vendor/covenant.js';
 import { amountToAtoms } from './rpc.mjs';
 import { market as makeMarket } from './market.mjs';
 import { Rejected, cleanTerminalText } from './approve.mjs';
 import { PROVIDER } from './server.mjs';
 import { ORDER_FEATURES } from '../vendor/market-plan.js';
+import { signPsetWithCore, validateBase64Pset } from './pset.mjs';
 
 const SILENT_NO_SESSION = new Set(['getCapabilities', 'getNetwork', 'getWalletMode', 'getAccounts', 'connect']);
 const notConnected = () => Object.assign(new Error('this site is not connected; call connect first'), { code: 'no_session' });
 const isHex64 = (s) => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
 const SEQ_LN_CURRENCIES = new Set(['sqt', 'tsqt', 'sqrt']);
 const BTC_LN_CURRENCIES = new Set(['bc', 'tb', 'tbs', 'bcrt']);
+const SIGN_MESSAGE_MAX = 1000;
+const SIGN_MESSAGE_FORBIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\p{Cc}\p{Cf}\p{Cs}]/u;
+const MAX_RAW_TX_HEX_LEN = 1024 * 1024;
+
+export function validateSignMessage(raw) {
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > SIGN_MESSAGE_MAX || SIGN_MESSAGE_FORBIDDEN.test(raw)) {
+    throw new Error('message must be one line of text of at most 1000 characters');
+  }
+  return raw;
+}
+
+function p2pkhNetworkFor(address, networkName) {
+  const a = String(address || '').toLowerCase();
+  if (a.startsWith('bc1')) return { ...btc.NETWORK, pubKeyHash: 0 };
+  if (a.startsWith('tb1') || a.startsWith('bcrt1')) return { ...btc.TEST_NETWORK, pubKeyHash: 111 };
+  if (a.startsWith('ert1')) return { ...btc.TEST_NETWORK, pubKeyHash: 235 };
+  if (a.startsWith('ex1')) return { ...btc.NETWORK, pubKeyHash: 57 };
+  if (a.startsWith('tex1')) return { ...btc.TEST_NETWORK, pubKeyHash: 36 };
+  if (networkName === 'main' || networkName === 'sequentia') return { ...btc.NETWORK, pubKeyHash: 0 };
+  if (networkName === 'liquidv1') return { ...btc.NETWORK, pubKeyHash: 57 };
+  if (networkName === 'liquidtestnet') return { ...btc.TEST_NETWORK, pubKeyHash: 36 };
+  if (networkName === 'elementsregtest') return { ...btc.TEST_NETWORK, pubKeyHash: 235 };
+  return { ...btc.TEST_NETWORK, pubKeyHash: 111 };
+}
+
+function validateRawTxHex(raw) {
+  if (typeof raw !== 'string') throw new Error('hex must be a valid raw transaction hex string');
+  const hex = raw.trim();
+  if (!hex || hex.length < 20 || hex.length > MAX_RAW_TX_HEX_LEN || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
+    throw new Error('hex must be a valid raw transaction hex string');
+  }
+  return hex.toLowerCase();
+}
 
 function isCompressedPubkey(s) {
   if (typeof s !== 'string' || !/^0[23][0-9a-f]{64}$/.test(s)) return false;
@@ -279,7 +313,8 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
   }
 
   const methods = ['getCapabilities', 'getNetwork', 'getWalletMode', 'connect', 'getAccounts', 'getBalances', 'getAddress'];
-  if (core) methods.push('getStakerPublicKey', 'getDelegationState', 'delegateToPool', 'undelegatePool', 'claimPoolRewards');
+  if (core) methods.push('signMessage', 'getUtxos', 'signPset', 'getStakerPublicKey', 'getDelegationState', 'delegateToPool', 'undelegatePool', 'claimPoolRewards');
+  if (core || bitcoin) methods.push('broadcast');
   if (mkt) methods.push('placeOrder', 'getOrders', 'cancelOrder');
   if (lightning.length) methods.push('lnChannels', 'createInvoice', 'payInvoice');
   if (leaves) methods.push('getLeafBalances', 'getLeafAddress', 'requestLeafReceive');
@@ -431,7 +466,7 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
 
   const handlers = {
     getCapabilities: async () => ({ provider: PROVIDER, version, network: (await chainInfo().catch(() => ({ network: null }))).network, methods, features: [
-      ...(core ? ['sequentia-core'] : []), ...(bitcoin ? ['bitcoin-core'] : []), ...lightning.map((l) => 'lightning-' + l.chain), ...(leaves ? ['leaves'] : []),
+      ...(core ? ['sequentia-core', 'sign-message', 'pset-site-built', 'pset-sighash'] : []), ...(bitcoin ? ['bitcoin-core'] : []), ...lightning.map((l) => 'lightning-' + l.chain), ...(leaves ? ['leaves'] : []),
       ...(mkt ? ORDER_FEATURES : []),
     ], events: ['accountsChanged', 'disconnect', 'modeChanged'] }),
     getNetwork: () => chainInfo(),
@@ -464,6 +499,173 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
       let btc = '0';
       if (bitcoin) { const b = await bitcoin.wcall('getbalances'); btc = (amountToAtoms(b.mine.trusted) + amountToAtoms(b.mine.untrusted_pending || 0)).toString(); }
       return { assets, btc, openamp: {} };
+    },
+
+    signMessage: async (p, ctx) => {
+      const message = validateSignMessage(p && p.message);
+      const account = await accountOf();
+      const info = await core.wcall('getaddressinfo', [account.address]);
+      if (!info || info.ismine === false) {
+        throw new Error('the connected account address does not belong to this wallet');
+      }
+      let signingAddress = null;
+      const pubHex = typeof info.pubkey === 'string' ? info.pubkey.toLowerCase() : '';
+      if (isCompressedPubkey(pubHex)) {
+        if (info.iswitness && info.witness_version != null && Number(info.witness_version) !== 0) {
+          throw new Error('the connected account address is not a P2WPKH or P2PKH key address');
+        }
+        const net = p2pkhNetworkFor(account.address, account.network);
+        const derived = btc.p2pkh(hexToBytes(pubHex), net);
+        const pubHashHex = bytesToHex(derived.hash);
+        if (info.iswitness && Number(info.witness_version) === 0 && typeof info.witness_program === 'string') {
+          if (info.witness_program.toLowerCase() !== pubHashHex) {
+            throw new Error('the connected account key does not match its address');
+          }
+        } else if (typeof info.scriptPubKey === 'string' && /^0014[0-9a-f]{40}$/i.test(info.scriptPubKey)) {
+          if (info.scriptPubKey.slice(4).toLowerCase() !== pubHashHex) {
+            throw new Error('the connected account key does not match its address');
+          }
+        } else if (typeof info.scriptPubKey === 'string' && /^76a914[0-9a-f]{40}88ac$/i.test(info.scriptPubKey)) {
+          if (info.scriptPubKey.slice(6, 46).toLowerCase() !== pubHashHex) {
+            throw new Error('the connected account key does not match its address');
+          }
+        }
+        signingAddress = derived.address;
+      } else if (!info.iswitness && !info.isscript && typeof info.scriptPubKey === 'string' && /^76a914[0-9a-f]{40}88ac$/i.test(info.scriptPubKey)) {
+        signingAddress = info.unconfidential || info.address || account.address;
+      } else {
+        throw new Error('the connected account address does not have a single signing key');
+      }
+
+      const ok = await approver.ask({
+        title: 'A site asks to sign a message',
+        origin: ctx.origin,
+        lines: [
+          'This proves the wallet is yours. It moves no coins.',
+          `Address: ${account.address}`,
+          `Message: ${message}`,
+        ],
+      });
+      if (!ok) throw new Rejected();
+
+      let signature;
+      try {
+        signature = await core.wcall('signmessage', [signingAddress, message]);
+      } catch (e) {
+        const raw = String((e && e.message) || e || '');
+        if ((e && e.code === -13) || /wallet is locked|walletpassphrase|passphrase/i.test(raw)) {
+          throw new Error('the Sequentia Core wallet is locked; unlock it and try again');
+        }
+        if ((e && e.code === -4) || /private key not available|does not have the private key/i.test(raw)) {
+          throw new Error('Sequentia Core could not sign with the connected address key');
+        }
+        throw new Error(cleanTerminalText(raw).trim() || 'Sequentia Core could not sign the message');
+      }
+      if (typeof signature !== 'string' || !signature.trim()) {
+        throw new Error('Sequentia Core did not return a signature');
+      }
+      return { address: account.address, signature };
+    },
+
+    getUtxos: async (p) => {
+      const rawAsset = p && p.asset != null && p.asset !== '' ? String(p.asset) : null;
+      const filterAsset = rawAsset == null ? null : rawAsset.toLowerCase();
+      if (filterAsset !== null && !isHex64(filterAsset)) {
+        throw new Error('asset must be a 64-hex asset id');
+      }
+      const [rawUtxos, tipHeight] = await Promise.all([
+        core.wcall('listunspent', [0]),
+        core.ncall('getblockcount').catch(() => null),
+      ]);
+      const tip = Number.isInteger(Number(tipHeight)) && tipHeight != null ? Number(tipHeight) : null;
+      const utxos = [];
+      for (const u of Array.isArray(rawUtxos) ? rawUtxos : []) {
+        if (!u || u.spendable === false) continue;
+        const txid = typeof u.txid === 'string' ? u.txid.toLowerCase() : null;
+        const vout = Number(u.vout);
+        const asset = typeof u.asset === 'string' ? u.asset.toLowerCase() : null;
+        const scriptPubkey = typeof u.scriptPubKey === 'string' ? u.scriptPubKey.toLowerCase() : null;
+        if (!isHex64(txid) || !Number.isInteger(vout) || vout < 0 || !isHex64(asset) || !scriptPubkey || u.amount == null) continue;
+        if (filterAsset && asset !== filterAsset) continue;
+        const atoms = amountToAtoms(u.amount);
+        if (atoms < 0n) continue;
+        const confs = Number.isInteger(u.confirmations) ? u.confirmations : 0;
+        const height = confs > 0 && tip != null ? Math.max(0, tip - confs + 1) : null;
+        const explicit = !(u.amountcommitment || u.assetcommitment);
+        utxos.push({
+          txid,
+          vout,
+          asset,
+          value: atoms.toString(),
+          scriptPubkey,
+          address: typeof u.address === 'string' ? u.address : null,
+          height,
+          explicit,
+        });
+      }
+      return { utxos };
+    },
+
+    signPset: async (p, ctx) => {
+      const account = await accountOf();
+      return signPsetWithCore({
+        core,
+        meta,
+        approver,
+        origin: ctx.origin,
+        params: p,
+        accountAddress: account.address,
+      });
+    },
+
+    broadcast: async (p) => {
+      const chain = p && p.chain != null && p.chain !== '' ? String(p.chain).toLowerCase() : 'sequentia';
+      if (chain !== 'sequentia' && chain !== 'bitcoin') {
+        throw new Error('chain must be "sequentia" or "bitcoin"');
+      }
+      const hasPset = p && p.pset != null && p.pset !== '';
+      const hasHex = p && p.hex != null && p.hex !== '';
+      if (hasPset && hasHex) throw new Error('provide either pset or hex, not both');
+      if (!hasPset && !hasHex) throw new Error('pset or hex is required');
+
+      if (chain === 'bitcoin') {
+        if (!bitcoin) throw new Error('no Bitcoin Core node is configured here');
+        if (hasPset) throw new Error('bitcoin broadcast requires raw transaction hex, not a PSET');
+        const hex = validateRawTxHex(p.hex);
+        try {
+          const txid = await bitcoin.ncall('sendrawtransaction', [hex]);
+          if (typeof txid !== 'string' || !txid) throw new Error('Bitcoin Core did not return a transaction id');
+          return { txid };
+        } catch (e) {
+          throw new Error(cleanTerminalText((e && e.message) || String(e)).trim() || 'Bitcoin Core rejected the transaction');
+        }
+      }
+
+      if (!core) throw new Error('no Sequentia Core node is configured here');
+      let rawHex;
+      if (hasPset) {
+        const pset = validateBase64Pset(p.pset);
+        let finalized;
+        try {
+          finalized = await core.ncall('finalizepsbt', [pset, true]);
+        } catch (e) {
+          throw new Error(cleanTerminalText((e && e.message) || String(e)).trim() || 'Sequentia Core could not finalize the PSET');
+        }
+        if (!finalized || finalized.complete !== true || typeof finalized.hex !== 'string' || !finalized.hex) {
+          throw new Error('the transaction is not completely signed and could not be finalized');
+        }
+        rawHex = validateRawTxHex(finalized.hex);
+      } else {
+        rawHex = validateRawTxHex(p.hex);
+      }
+
+      try {
+        const txid = await core.ncall('sendrawtransaction', [rawHex]);
+        if (typeof txid !== 'string' || !txid) throw new Error('Sequentia Core did not return a transaction id');
+        return { txid };
+      } catch (e) {
+        throw new Error(cleanTerminalText((e && e.message) || String(e)).trim() || 'Sequentia Core rejected the transaction');
+      }
     },
 
     placeOrder: (p, ctx) => mkt.placeOrder(p, ctx, approver),
