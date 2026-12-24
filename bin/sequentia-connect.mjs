@@ -46,6 +46,18 @@ log(`serves: ${stack.methods.join(', ')}`);
 
 // Orders resting on the book are listed once their funding is in a block.
 const tick = setInterval(() => { if (stack.market) stack.market.progress().catch(() => {}); }, 15_000);
-const stop = async () => { clearInterval(tick); approver.close(); await srv.close(); process.exit(0); };
+let stopping = false;
+const stop = async () => {
+  if (stopping) return;
+  stopping = true;
+  clearInterval(tick);
+  approver.close();
+  await Promise.race([
+    stack.dropActiveBuilds().catch(() => {}),
+    new Promise((r) => setTimeout(r, 2000)),
+  ]);
+  await srv.close();
+  process.exit(0);
+};
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);

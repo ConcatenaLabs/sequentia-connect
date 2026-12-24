@@ -7,6 +7,8 @@
 // the owner in the terminal first (approve.mjs) and does nothing on any answer but yes.
 import fs from 'node:fs';
 import path from 'node:path';
+import { secp256k1 } from '../vendor/btc.js';
+import { hexToBytes } from '../vendor/covenant.js';
 import { amountToAtoms } from './rpc.mjs';
 import { market as makeMarket } from './market.mjs';
 import { Rejected, cleanTerminalText } from './approve.mjs';
@@ -18,6 +20,158 @@ const notConnected = () => Object.assign(new Error('this site is not connected; 
 const isHex64 = (s) => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
 const SEQ_LN_CURRENCIES = new Set(['sqt', 'tsqt', 'sqrt']);
 const BTC_LN_CURRENCIES = new Set(['bc', 'tb', 'tbs', 'bcrt']);
+
+function isCompressedPubkey(s) {
+  if (typeof s !== 'string' || !/^0[23][0-9a-f]{64}$/.test(s)) return false;
+  try { return secp256k1.utils.isValidPublicKey(hexToBytes(s), true); }
+  catch { return false; }
+}
+
+function shortKey(hex) {
+  return typeof hex === 'string' && hex.length > 20 ? `${hex.slice(0, 12)}…${hex.slice(-8)}` : String(hex || 'unknown');
+}
+
+function codedError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+function parseCompressedPubkey(raw, name, { optional = false } = {}) {
+  if (optional && raw == null) return null;
+  if (typeof raw !== 'string') {
+    throw codedError('INVALID_PARAMS', `${name} must be a valid 66-hex-character compressed secp256k1 public key (02 or 03 prefix)`);
+  }
+  const normalized = raw.toLowerCase();
+  if (!isCompressedPubkey(normalized)) {
+    throw codedError('INVALID_PARAMS', `${name} must be a valid 66-hex-character compressed secp256k1 public key (02 or 03 prefix)`);
+  }
+  return normalized;
+}
+
+function delegationSnapshot(entry) {
+  const rec = entry && entry.record && typeof entry.record === 'object' ? entry.record : null;
+  return {
+    controller: entry && typeof entry.controller === 'string' ? entry.controller : null,
+    delegated: Boolean(entry && entry.delegated === true),
+    signer: entry && entry.delegated === true && typeof entry.signer === 'string' ? entry.signer : null,
+    recordTxid: rec && typeof rec.txid === 'string' ? rec.txid : null,
+    recordVout: rec && rec.vout != null ? Number(rec.vout) : null,
+    confirmed: rec ? rec.confirmed !== false : null,
+    changing: rec ? rec.changing === true : false,
+  };
+}
+
+function sameSnapshot(a, b) {
+  return a.controller === b.controller
+    && a.delegated === b.delegated
+    && a.signer === b.signer
+    && a.recordTxid === b.recordTxid
+    && a.recordVout === b.recordVout
+    && a.confirmed === b.confirmed
+    && a.changing === b.changing;
+}
+
+function builtFeeAtoms(built) {
+  let total = 0n;
+  let seen = false;
+  for (const tx of built.transactions) {
+    if (tx.fee != null) { total += amountToAtoms(tx.fee); seen = true; }
+  }
+  if (seen) return total;
+  return built.result && built.result.fee != null ? amountToAtoms(built.result.fee) : null;
+}
+
+function findAuthSummary(built) {
+  const res = built.result || {};
+  const txs = built.transactions;
+  const authTx = (typeof res.authorization_txid === 'string' && txs.find((t) => t.txid === res.authorization_txid))
+    || (txs.length > 1 ? txs[0] : null);
+  if (!authTx) return null;
+  let amountAtoms = res.authorization_amount != null ? amountToAtoms(res.authorization_amount) : null;
+  if (amountAtoms == null && Array.isArray(authTx.outputs)) {
+    const laterInputs = new Set();
+    for (const t of txs) {
+      if (t === authTx || !Array.isArray(t.inputs)) continue;
+      for (const inp of t.inputs) {
+        if (inp && inp.txid === authTx.txid && inp.vout != null) laterInputs.add(Number(inp.vout));
+      }
+    }
+    const spentOut = authTx.outputs.find((o) => o && o.amount != null && laterInputs.has(Number(o.n)));
+    const fallbackOut = authTx.outputs.find((o) => o && o.amount != null && o.kind === 'address' && !o.change);
+    const chosen = spentOut || fallbackOut;
+    if (chosen) amountAtoms = amountToAtoms(chosen.amount);
+  }
+  const feeAtoms = res.authorization_fee != null
+    ? amountToAtoms(res.authorization_fee)
+    : (authTx.fee != null ? amountToAtoms(authTx.fee) : null);
+  return { amountAtoms, feeAtoms };
+}
+
+function findDelegationOutputAtoms(built) {
+  const res = built.result || {};
+  if (res.record_amount != null) return amountToAtoms(res.record_amount);
+  for (const tx of built.transactions) {
+    if (!Array.isArray(tx.outputs)) continue;
+    const out = tx.outputs.find((o) => o && o.kind === 'delegation' && o.amount != null);
+    if (out) return amountToAtoms(out.amount);
+  }
+  return null;
+}
+
+function findLeaveReturn(built) {
+  const res = built.result || {};
+  let amountAtoms = res.amount != null ? amountToAtoms(res.amount) : null;
+  let destination = typeof res.destination === 'string' && res.destination ? res.destination : null;
+  for (const tx of built.transactions) {
+    if (!Array.isArray(tx.outputs)) continue;
+    const out = tx.outputs.find((o) => o && o.kind === 'address' && o.amount != null);
+    if (out) {
+      if (amountAtoms == null) amountAtoms = amountToAtoms(out.amount);
+      if (!destination && typeof out.address === 'string' && out.address) destination = out.address;
+      break;
+    }
+  }
+  return { amountAtoms, destination };
+}
+
+function intAtoms(v) {
+  if (v == null) return 0n;
+  if (typeof v === 'bigint') return v;
+  const s = String(v).trim();
+  if (!/^\d+$/.test(s)) throw new Error('expected a whole number of atoms');
+  return BigInt(s);
+}
+
+function formatAtoms8(atoms) {
+  const a = BigInt(atoms);
+  const neg = a < 0n;
+  const x = neg ? -a : a;
+  const i = x / 100000000n;
+  const f = (x % 100000000n).toString().padStart(8, '0').replace(/0+$/, '');
+  return (neg ? '-' : '') + i.toString() + (f ? '.' + f : '');
+}
+
+function selectDelegationRow(rows) {
+  const list = Array.isArray(rows) ? rows.filter((r) => r && typeof r === 'object') : [];
+  if (!list.length) return null;
+  const active = list.filter((r) => r.delegated === true || (r.record && typeof r.record === 'object'));
+  const pool = active.length ? active : list;
+  let best = pool[0];
+  let bestWeight = intAtoms(best.weight);
+  for (let i = 1; i < pool.length; i++) {
+    const w = intAtoms(pool[i].weight);
+    if (w > bestWeight) { best = pool[i]; bestWeight = w; }
+  }
+  return best;
+}
+
+function amountMapToAtoms(obj) {
+  const out = {};
+  if (!obj || typeof obj !== 'object') return out;
+  for (const [asset, val] of Object.entries(obj)) {
+    if (val != null) out[asset] = amountToAtoms(val).toString();
+  }
+  return out;
+}
 
 function parseCallerAsset(raw) {
   if (raw == null || raw === '') return null;
@@ -125,9 +279,147 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
   }
 
   const methods = ['getCapabilities', 'getNetwork', 'getWalletMode', 'connect', 'getAccounts', 'getBalances', 'getAddress'];
+  if (core) methods.push('getStakerPublicKey', 'getDelegationState', 'delegateToPool', 'undelegatePool', 'claimPoolRewards');
   if (mkt) methods.push('placeOrder', 'getOrders', 'cancelOrder');
   if (lightning.length) methods.push('lnChannels', 'createInvoice', 'payInvoice');
   if (leaves) methods.push('getLeafBalances', 'getLeafAddress', 'requestLeafReceive');
+
+  async function nativeAssetLabel() {
+    const ci = await chainInfo().catch(() => ({ network: null }));
+    if (ci.network === 'sequentia-testnet') return 'tSEQ';
+    if (ci.network === 'sequentia') return 'SEQ';
+    return 'bitcoin';
+  }
+
+  async function nativeTicker() {
+    const label = await nativeAssetLabel();
+    return label === 'tSEQ' ? 'tSEQ' : 'SEQ';
+  }
+
+  async function readLiquidTseqAtoms() {
+    const [bals, labels, nativeLabel] = await Promise.all([
+      core.wcall('getbalances'),
+      core.ncall('dumpassetlabels').catch(() => ({})),
+      nativeAssetLabel(),
+    ]);
+    const mine = (bals && bals.mine) || {};
+    const keys = [nativeLabel];
+    if (labels && typeof labels[nativeLabel] === 'string') {
+      const hex = labels[nativeLabel].toLowerCase();
+      if (isHex64(hex)) keys.push(hex);
+    }
+    const pick = (bucket) => {
+      if (bucket == null) return 0n;
+      if (typeof bucket === 'number' || typeof bucket === 'string') return amountToAtoms(bucket);
+      if (typeof bucket !== 'object') return 0n;
+      for (const k of keys) {
+        if (bucket[k] != null) return amountToAtoms(bucket[k]);
+      }
+      return 0n;
+    };
+    return (pick(mine.trusted) + pick(mine.untrusted_pending)).toString();
+  }
+
+  const PROVIDER_ERROR_CODES = new Set([
+    'INVALID_PARAMS', 'SELF_DELEGATION', 'ALREADY_DELEGATED', 'NOT_DELEGATED',
+    'PENDING_DELEGATION', 'STAKING_STATE_CHANGED', 'STAKING_BUSY', 'STAKING_UNAVAILABLE',
+    'rejected', 'no_session',
+  ]);
+
+  function mapStakingRpcError(err, op) {
+    if (err instanceof Rejected || (err && PROVIDER_ERROR_CODES.has(err.code))) return err;
+    const raw = String((err && err.message) || err || '');
+    const code = err && err.code;
+    log(`staking ${op} failed: ${raw}`);
+    const partialMatch = raw.match(/(\d+)\s+of\s+(\d+)\s+transactions\s+were\s+sent/i);
+    if (partialMatch) {
+      return codedError(
+        'STAKING_STATE_CHANGED',
+        `${partialMatch[1]} of ${partialMatch[2]} staking transactions were already broadcast before a later transaction was refused; check delegation state before retrying`,
+      );
+    }
+    if (code === -32601 || /method not found|con_pos|proof-of-stake.*not enabled/i.test(raw)) {
+      return codedError('STAKING_UNAVAILABLE', 'staking is not available on this Sequentia Core node');
+    }
+    if (/more than one key|staker keys are/i.test(raw)) {
+      return codedError('STAKING_UNAVAILABLE', 'multiple staking keys exist in this wallet and could not be disambiguated');
+    }
+    if (/locked by another pending|already held by another pending/i.test(raw)) {
+      return codedError('STAKING_BUSY', 'another staking transaction is already pending in this wallet');
+    }
+    if (code === -13 || /wallet is locked|walletpassphrase|passphrase/i.test(raw)) {
+      return codedError('STAKING_UNAVAILABLE', 'the Sequentia Core wallet is locked; unlock it and try again');
+    }
+    if (/already been sent and is waiting to confirm|still waiting to confirm/i.test(raw)) {
+      return codedError('PENDING_DELEGATION', 'a change to this delegation is already waiting to confirm');
+    }
+    if (/already delegates to/i.test(raw)) {
+      return codedError('ALREADY_DELEGATED', 'this wallet is already delegated to that pool');
+    }
+    if (/not delegating any stake|holds no delegation/i.test(raw)) {
+      return codedError('NOT_DELEGATED', 'this wallet is not delegating any stake');
+    }
+    if (/nothing staked to lend/i.test(raw)) {
+      return codedError('STAKING_UNAVAILABLE', 'this wallet has no bonded stake to delegate');
+    }
+    if (/insufficient funds|not enough/i.test(raw)) {
+      return codedError('STAKING_UNAVAILABLE', 'insufficient liquid balance to fund the staking transaction');
+    }
+    if (/no pot to claim|nothing to pay|still inside coinbase maturity|minimum payout|not yet worth claiming|cannot cover its own claim fee/i.test(raw)) {
+      return codedError('STAKING_UNAVAILABLE', 'no claimable pool rewards are ready right now');
+    }
+    if (/statement-expired|coin-spent|fee-rules|nothing was sent/i.test(raw)) {
+      return codedError('STAKING_STATE_CHANGED', 'staking transaction could no longer be broadcast; nothing was sent');
+    }
+    return codedError('STAKING_UNAVAILABLE', `Sequentia Core could not complete ${op}`);
+  }
+
+  let stakingBusy = false;
+  async function withStakingLock(fn) {
+    if (stakingBusy) throw codedError('STAKING_BUSY', 'another staking request is already in progress');
+    stakingBusy = true;
+    try { return await fn(); }
+    finally { stakingBusy = false; }
+  }
+
+  const activeBuildTxids = new Set();
+
+  async function dropActiveBuilds() {
+    if (!core || !activeBuildTxids.size) return;
+    const txids = [...activeBuildTxids];
+    activeBuildTxids.clear();
+    await core.wcall('dropbuilt', [txids]).catch(() => {});
+  }
+
+  async function tryBuildOnly(command, rpcArgs) {
+    try {
+      const built = await core.wcall('buildonly', [command, rpcArgs]);
+      const rawTxs = built && typeof built === 'object' && Array.isArray(built.transactions) ? built.transactions : null;
+      const dropMalformed = async () => {
+        if (!rawTxs) return;
+        const ids = rawTxs.map((t) => (t && typeof t.txid === 'string' && t.txid ? t.txid : null)).filter(Boolean);
+        if (ids.length) await core.wcall('dropbuilt', [ids]).catch(() => {});
+      };
+      if (!rawTxs || !rawTxs.length) {
+        throw new Error(`buildonly ${command} returned an invalid build`);
+      }
+      const txids = [];
+      const hexes = [];
+      for (const tx of rawTxs) {
+        if (!tx || typeof tx.txid !== 'string' || !tx.txid || typeof tx.hex !== 'string' || !tx.hex) {
+          await dropMalformed();
+          throw new Error(`buildonly ${command} returned an incomplete transaction`);
+        }
+        txids.push(tx.txid);
+        hexes.push(tx.hex);
+      }
+      for (const id of txids) activeBuildTxids.add(id);
+      return { result: built.result && typeof built.result === 'object' ? built.result : {}, transactions: rawTxs, txids, hexes };
+    } catch (e) {
+      if (e && (e.code === -32601 || /method not found/i.test(String(e.message || '')))) return null;
+      throw e;
+    }
+  }
 
   const lnOnChain = (want) => {
     const n = lightning.find((l) => l.chain === want);
@@ -148,9 +440,10 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
     connect: async (p, ctx) => {
       const account = await accountOf();
       if (ctx.connected) return account;
+      const seen = core ? 'your balances, and your staking delegation status' : 'your balances';
       const ok = await approver.ask({ title: 'A site asks to connect', origin: ctx.origin, lines: [
-        `It will see: ${account.address}${account.btcAddress ? ' and ' + account.btcAddress : ''}, and your balances.`,
-        'It can ask for trades and payments; each one is shown here first, and nothing is signed until you approve it.',
+        `It will see: ${account.address}${account.btcAddress ? ' and ' + account.btcAddress : ''}, ${seen}.`,
+        'It can ask for trades, staking actions and payments; each one is shown here first, and nothing is signed until you approve it.',
       ] });
       if (!ok) throw new Rejected();
       return ctx.grant(account);
@@ -176,6 +469,347 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
     placeOrder: (p, ctx) => mkt.placeOrder(p, ctx, approver),
     getOrders: (p, ctx) => mkt.getOrders(ctx),
     cancelOrder: (p, ctx) => mkt.cancelOrder(p, ctx, approver),
+
+    getStakerPublicKey: async () => {
+      try {
+        const rawRows = await core.wcall('listdelegations');
+        const entry = selectDelegationRow(rawRows);
+        const pubkey = entry && isCompressedPubkey(entry.controller) ? entry.controller : null;
+        return { staker_pubkey: pubkey };
+      } catch (e) {
+        throw mapStakingRpcError(e, 'getStakerPublicKey');
+      }
+    },
+
+    getDelegationState: async () => {
+      let rawRows, liquidTseqAtoms;
+      try {
+        [rawRows, liquidTseqAtoms] = await Promise.all([
+          core.wcall('listdelegations'),
+          readLiquidTseqAtoms(),
+        ]);
+      } catch (e) {
+        throw mapStakingRpcError(e, 'getDelegationState');
+      }
+      const entry = selectDelegationRow(rawRows);
+      const stakerPubkey = entry && isCompressedPubkey(entry.controller) ? entry.controller : null;
+      const rec = entry && entry.record && typeof entry.record === 'object' ? entry.record : null;
+
+      let stakedWeight = 0n;
+      if (entry && entry.weight != null) {
+        stakedWeight = intAtoms(entry.weight);
+      } else if (stakerPubkey) {
+        const info = await core.ncall('getstakerinfo', [true, true]).catch(() => null);
+        if (info && info[stakerPubkey] && info[stakerPubkey].weight != null) {
+          stakedWeight = intAtoms(info[stakerPubkey].weight);
+        }
+      }
+
+      const recordAtoms = rec && rec.amount != null ? amountToAtoms(rec.amount).toString() : '0';
+      const recordTxid = rec && typeof rec.txid === 'string' ? rec.txid : null;
+
+      let state = 'none';
+      let poolSigner = null;
+      let canJoin = false;
+      let canMove = false;
+      let canLeave = false;
+      let pendingNotice = null;
+
+      if (rec && (rec.changing === true || rec.confirmed === false)) {
+        state = 'waiting';
+        poolSigner = entry.delegated === true && isCompressedPubkey(entry.signer) ? entry.signer : null;
+        pendingNotice = rec.changing === true
+          ? 'A change to your delegation is waiting to confirm.'
+          : 'Your delegation is waiting to confirm.';
+      } else if (entry && entry.delegated === true) {
+        state = 'in-pool';
+        poolSigner = isCompressedPubkey(entry.signer) ? entry.signer : null;
+        canMove = !!rec;
+        canLeave = !!rec;
+      } else {
+        state = 'none';
+        canJoin = Boolean(stakerPubkey && BigInt(liquidTseqAtoms) > 0n);
+      }
+
+      return {
+        stakerPubkey,
+        state,
+        poolSigner,
+        recordAtoms,
+        recordTxid,
+        stakedAtoms: stakedWeight.toString(),
+        liquidTseqAtoms,
+        canJoin,
+        canMove,
+        canLeave,
+        pendingNotice,
+      };
+    },
+
+    delegateToPool: async (p, ctx) => {
+      const signer = parseCompressedPubkey(p && p.signer, 'signer');
+      return withStakingLock(async () => {
+        let rawRows;
+        try { rawRows = await core.wcall('listdelegations'); }
+        catch (e) { throw mapStakingRpcError(e, 'delegateToPool'); }
+        const rows = Array.isArray(rawRows) ? rawRows.filter((r) => r && typeof r === 'object') : [];
+        const entry = selectDelegationRow(rows);
+        const rec = entry && entry.record && typeof entry.record === 'object' ? entry.record : null;
+        if (rec && (rec.changing === true || rec.confirmed === false)) {
+          throw codedError('PENDING_DELEGATION', 'a change to this delegation is already waiting to confirm');
+        }
+        if (entry && entry.controller === signer) {
+          throw codedError('SELF_DELEGATION', 'cannot delegate to your own staker key; use undelegatePool to stop delegating');
+        }
+        if (entry && entry.delegated === true && entry.signer === signer) {
+          throw codedError('ALREADY_DELEGATED', 'this wallet is already delegated to that pool');
+        }
+        if (entry && entry.delegated === true && !rec) {
+          throw codedError('STAKING_UNAVAILABLE', 'this wallet does not hold the delegation record needed to move this delegation');
+        }
+        const beforeSnap = delegationSnapshot(entry);
+        const action = entry && entry.delegated === true ? 'move' : 'join';
+        const previousSigner = action === 'move' && isCompressedPubkey(entry.signer) ? entry.signer : null;
+        const controller = entry && isCompressedPubkey(entry.controller) ? entry.controller : null;
+        const rpcArgs = controller ? [signer, null, controller] : [signer];
+        let built;
+        try { built = await tryBuildOnly('delegatestake', rpcArgs); }
+        catch (e) { throw mapStakingRpcError(e, 'delegateToPool'); }
+
+        let sent = false;
+        let res;
+        try {
+          const tk = await nativeTicker();
+          const shownController = controller || (built && isCompressedPubkey(built.result.controller) ? built.result.controller : null);
+          const stakedWeight = built && built.result.delegated_weight != null
+            ? intAtoms(built.result.delegated_weight)
+            : (entry && entry.weight != null ? intAtoms(entry.weight) : 0n);
+
+          const lines = action === 'move'
+            ? [
+              'Action: Move delegation to a new pool',
+              ...(shownController ? [`Staker key: ${shortKey(shownController)}`] : []),
+              `Current pool signer: ${previousSigner || 'unknown'}`,
+              `Target pool signer: ${signer}`,
+              ...(stakedWeight > 0n ? [`Staked weight: ${formatAtoms8(stakedWeight)} ${tk}`] : []),
+            ]
+            : [
+              'Action: Join pool (create delegation record)',
+              ...(shownController ? [`Staker key: ${shortKey(shownController)}`] : []),
+              `Target pool signer: ${signer}`,
+              ...(stakedWeight > 0n ? [`Staked weight: ${formatAtoms8(stakedWeight)} ${tk}`] : []),
+            ];
+
+          if (built) {
+            const recordAtoms = findDelegationOutputAtoms(built);
+            const feeAtoms = builtFeeAtoms(built);
+            const auth = findAuthSummary(built);
+            if (recordAtoms != null) {
+              lines.push(action === 'move'
+                ? `New delegation record (after fee): ${formatAtoms8(recordAtoms)} ${tk}`
+                : `Delegation record: ${formatAtoms8(recordAtoms)} ${tk} (returned on leave, less fee)`);
+            }
+            if (auth) {
+              const parts = [];
+              if (auth.amountAtoms != null) parts.push(`${formatAtoms8(auth.amountAtoms)} ${tk}`);
+              if (auth.feeAtoms != null) parts.push(`fee: ${formatAtoms8(auth.feeAtoms)} ${tk}`);
+              if (parts.length) lines.push(`Authorization payment (to your own staker key): ${parts.join(' (')}${parts.length > 1 ? ')' : ''}`);
+            }
+            if (feeAtoms != null) {
+              if (built.transactions.length > 1) {
+                lines.push(`Total network fees (${built.transactions.length} txs): ${formatAtoms8(feeAtoms)} ${tk}`);
+              } else if (action === 'move') {
+                lines.push(`Network fee (paid from record): ${formatAtoms8(feeAtoms)} ${tk}`);
+              } else {
+                lines.push(`Network fee: ${formatAtoms8(feeAtoms)} ${tk}`);
+              }
+            }
+            if (typeof built.result.note === 'string' && built.result.note.trim()) {
+              lines.push(`Note: ${built.result.note.trim()}`);
+            }
+          }
+
+          if (action === 'move') {
+            lines.push('Moving spends your existing delegation record; any unclaimed proportional pot share in the previous pool is forfeited on move.');
+            lines.push('Your staked coins do not move and the pool can never spend them.');
+          } else {
+            lines.push('Your staked coins do not move and the pool can never spend them; you can leave at any time.');
+          }
+
+          const ok = await approver.ask({
+            title: action === 'move' ? 'A site asks to move your stake delegation' : 'A site asks to delegate your stake to a pool',
+            origin: ctx.origin,
+            lines,
+          });
+          if (!ok) throw new Rejected();
+
+          let afterRows;
+          try { afterRows = await core.wcall('listdelegations'); }
+          catch (e) { throw mapStakingRpcError(e, 'delegateToPool'); }
+          const afterSnap = delegationSnapshot(selectDelegationRow(afterRows));
+          if (!sameSnapshot(beforeSnap, afterSnap)) {
+            throw codedError('STAKING_STATE_CHANGED', 'delegation state changed while waiting for approval; nothing was sent');
+          }
+
+          try {
+            if (built) {
+              await core.wcall('sendbuilt', [built.hexes]);
+              sent = true;
+              for (const id of built.txids) activeBuildTxids.delete(id);
+              res = built.result;
+            } else {
+              res = await core.wcall('delegatestake', rpcArgs);
+            }
+          } catch (e) {
+            throw mapStakingRpcError(e, 'delegateToPool');
+          }
+        } finally {
+          if (built && !sent) {
+            for (const id of built.txids) activeBuildTxids.delete(id);
+            await core.wcall('dropbuilt', [built.txids]).catch(() => {});
+          }
+        }
+
+        const txid = (res && typeof res.txid === 'string' && res.txid)
+          || (built ? built.txids[built.txids.length - 1] : null);
+        if (!txid) throw codedError('STAKING_UNAVAILABLE', 'Sequentia Core did not return a delegation transaction id');
+        const finalAction = res && res.previous_signer ? 'move' : action;
+        const out = { txid, action: finalAction, poolSigner: signer };
+        if (res && typeof res.authorization_txid === 'string' && res.authorization_txid) out.authorization_txid = res.authorization_txid;
+        if (res && res.record_amount != null) out.record_amount = res.record_amount;
+        if (res && res.delegated_weight != null) out.delegated_weight = res.delegated_weight;
+        if (res && typeof res.note === 'string' && res.note) out.note = res.note;
+        return out;
+      });
+    },
+
+    undelegatePool: async (p, ctx) => withStakingLock(async () => {
+      let rawRows;
+      try { rawRows = await core.wcall('listdelegations'); }
+      catch (e) { throw mapStakingRpcError(e, 'undelegatePool'); }
+      const rows = Array.isArray(rawRows) ? rawRows.filter((r) => r && typeof r === 'object') : [];
+      const entry = selectDelegationRow(rows);
+      const rec = entry && entry.record && typeof entry.record === 'object' ? entry.record : null;
+      if (!entry || (!entry.delegated && !rec)) {
+        throw codedError('NOT_DELEGATED', 'this wallet is not delegating any stake');
+      }
+      if (rec && rec.changing === true) {
+        throw codedError('PENDING_DELEGATION', 'a change to this delegation is already waiting to confirm');
+      }
+      if (rec && rec.confirmed === false) {
+        throw codedError('PENDING_DELEGATION', 'the delegation is still waiting to confirm; wait until it confirms before leaving');
+      }
+      if (!rec) {
+        throw codedError('STAKING_UNAVAILABLE', 'this wallet does not hold the delegation record to reclaim');
+      }
+      if (!isCompressedPubkey(entry.controller)) {
+        throw codedError('STAKING_UNAVAILABLE', 'delegation entry has no valid controller public key');
+      }
+      const beforeSnap = delegationSnapshot(entry);
+      const rpcArgs = [entry.controller];
+      let built;
+      try { built = await tryBuildOnly('undelegatestake', rpcArgs); }
+      catch (e) { throw mapStakingRpcError(e, 'undelegatePool'); }
+
+      let sent = false;
+      let res;
+      try {
+        const currentPool = entry.delegated === true && isCompressedPubkey(entry.signer) ? entry.signer : null;
+        const tk = await nativeTicker();
+        const lines = [
+          'Action: Leave pool (reclaim delegation record)',
+          `Staker key: ${shortKey(entry.controller)}`,
+          `Current pool signer: ${currentPool || 'unknown'}`,
+        ];
+
+        if (built) {
+          const { amountAtoms, destination } = findLeaveReturn(built);
+          const feeAtoms = builtFeeAtoms(built);
+          if (amountAtoms != null) {
+            lines.push(`Returned to wallet: ${formatAtoms8(amountAtoms)} ${tk}${destination ? ` (${destination})` : ''}`);
+          }
+          if (feeAtoms != null) {
+            lines.push(`Network fee (paid from record): ${formatAtoms8(feeAtoms)} ${tk}`);
+          }
+        } else if (rec.amount != null) {
+          lines.push(`Record value returned (minus fee): ${formatAtoms8(amountToAtoms(rec.amount))} ${tk}`);
+        }
+
+        lines.push('Warning: Leaving forfeits any unclaimed proportional share of the pool\'s pending reward pot. Claim rewards first if eligible.');
+        lines.push('Your staked coins are not unstaked or moved; leaving is unilateral and takes effect on confirmation.');
+
+        const ok = await approver.ask({
+          title: 'A site asks to leave your staking pool',
+          origin: ctx.origin,
+          lines,
+        });
+        if (!ok) throw new Rejected();
+
+        let afterRows;
+        try { afterRows = await core.wcall('listdelegations'); }
+        catch (e) { throw mapStakingRpcError(e, 'undelegatePool'); }
+        const afterSnap = delegationSnapshot(selectDelegationRow(afterRows));
+        if (!sameSnapshot(beforeSnap, afterSnap)) {
+          throw codedError('STAKING_STATE_CHANGED', 'delegation state changed while waiting for approval; nothing was sent');
+        }
+
+        try {
+          if (built) {
+            await core.wcall('sendbuilt', [built.hexes]);
+            sent = true;
+            for (const id of built.txids) activeBuildTxids.delete(id);
+            res = built.result;
+          } else {
+            res = await core.wcall('undelegatestake', rpcArgs);
+          }
+        } catch (e) {
+          throw mapStakingRpcError(e, 'undelegatePool');
+        }
+      } finally {
+        if (built && !sent) {
+          for (const id of built.txids) activeBuildTxids.delete(id);
+          await core.wcall('dropbuilt', [built.txids]).catch(() => {});
+        }
+      }
+
+      const txid = (res && typeof res.txid === 'string' && res.txid)
+        || (built ? built.txids[0] : null);
+      if (!txid) throw codedError('STAKING_UNAVAILABLE', 'Sequentia Core did not return a leave transaction id');
+      return { txid, action: 'leave' };
+    }),
+
+    claimPoolRewards: async (p, ctx) => {
+      const signer = parseCompressedPubkey(p && p.signer, 'signer');
+      const controller = parseCompressedPubkey(p && p.controller, 'controller', { optional: true });
+      const ok = await approver.ask({
+        title: 'A site asks to claim staking pool rewards',
+        origin: ctx.origin,
+        lines: [
+          `Pool signer: ${signer}`,
+          controller
+            ? `Delegator controller (v2 reward rounds): ${controller}`
+            : 'Delegator controller: wallet default (v2 reward rounds)',
+          'Sweeps eligible pool rewards and pays delegators their consensus shares; the network fee comes out of the pool pot.',
+        ],
+      });
+      if (!ok) throw new Rejected();
+      const rpcArgs = controller ? [signer, controller] : [signer];
+      let res;
+      try { res = await core.wcall('claimpoolrewards', rpcArgs); }
+      catch (e) { throw mapStakingRpcError(e, 'claimPoolRewards'); }
+      if (!res || typeof res.txid !== 'string') throw codedError('STAKING_UNAVAILABLE', 'Sequentia Core did not return a claim transaction id');
+      const out = { txid: res.txid, poolSigner: signer };
+      if (controller) out.controller = controller;
+      if (res.rounds != null) out.rounds = Number(res.rounds);
+      if (res.pot_outputs != null) out.potOutputs = Number(res.pot_outputs);
+      if (res.delegators_paid != null) out.delegatorsPaid = Number(res.delegators_paid);
+      if (res.paid_to_you && typeof res.paid_to_you === 'object') out.paidToYou = amountMapToAtoms(res.paid_to_you);
+      if (res.distributed && typeof res.distributed === 'object') out.distributed = amountMapToAtoms(res.distributed);
+      if (res.repotted && typeof res.repotted === 'object') out.repotted = amountMapToAtoms(res.repotted);
+      if (res.fee != null) out.feeAtoms = amountToAtoms(res.fee).toString();
+      if (res.margin != null) out.marginAtoms = amountToAtoms(res.margin).toString();
+      return out;
+    },
 
     lnChannels: async () => {
       const channels = [];
@@ -299,7 +933,7 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
   };
 
   return {
-    meta, market: mkt, methods,
+    meta, market: mkt, methods, dropActiveBuilds,
     async handle(method, params, ctx) {
       if (!methods.includes(method)) throw new Error(`this wallet does not serve ${method}`);
       if (!SILENT_NO_SESSION.has(method) && !ctx.connected) throw notConnected();

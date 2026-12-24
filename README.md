@@ -4,8 +4,9 @@ Lets a website you allow use your own Sequentia stack: a Sequentia Core wallet, 
 Lightning node (SeqLN, or Core Lightning on Bitcoin), and the `arca` leaf wallet,
 with every signature and payment approved by you in the terminal where the daemon
 runs. Sequentia is a Bitcoin sidechain for asset tokenization and disintermediated
-exchanges; the SeqDEX site (https://sequentiatestnet.com/dex/) connects to this
-daemon as it connects to Ambra browser, the browser extension.
+exchanges; the SeqDEX site (https://sequentiatestnet.com/dex/) and the staking pool
+board (https://sequentiatestnet.com/pools/) connect to this daemon as they connect to
+Ambra browser, the browser extension.
 
 The daemon speaks the Sequentia website provider protocol, the same one the
 extension speaks
@@ -23,6 +24,11 @@ sees them.
 | `getCapabilities`, `getNetwork`, `getWalletMode` | who it is, which chain, which mode | no |
 | `connect` | gives the site your Sequentia address (and your BTC address when a Bitcoin wallet is configured) and a session | yes, once per site |
 | `getAccounts`, `getBalances`, `getAddress` | your addresses; every asset your Core wallet holds, each in its own atoms; BTC from your Bitcoin wallet | no |
+| `getStakerPublicKey` | your wallet's primary staking public key (66-hex compressed, or `null` when none) | no |
+| `getDelegationState` | your wallet's staking delegation status, staked weight and liquid native balance | no |
+| `delegateToPool` | delegates your stake weight to a pool signer (join or move) | yes |
+| `undelegatePool` | reclaims your delegation record and stops delegating | yes |
+| `claimPoolRewards` | sweeps eligible split-pool rewards for a pool signer | yes |
 | `placeOrder` | a market or limit order between two Sequentia assets | yes |
 | `getOrders` | your resting orders and trades, and where each stands | no |
 | `cancelOrder` | takes back what is left of a resting order once its time has run out, signed from `maker.seed` | yes |
@@ -56,6 +62,17 @@ fill, and a take-back time from an hour to a week (a day without one). The key
 that signs an order's listing and the key that alone can take it back after its
 time are drawn from `maker.seed` in the daemon's directory; keep that file as you
 keep a wallet backup.
+
+**Staking.** When a Sequentia Core wallet is configured, `getDelegationState` reads its
+delegation records (`listdelegations`) and liquid native balance (`getbalances`).
+`delegateToPool` and `undelegatePool` dry-run the transaction via Core's `buildonly`
+first so the terminal prompt shows the exact delegation record amount, any separate
+authorization payment, returned amount and network fees before waiting for your `yes`;
+on approval Core broadcasts those exact bytes via `sendbuilt` (and drops the build via
+`dropbuilt` on refusal or state change). `claimPoolRewards` likewise prompts in the
+terminal before calling `claimpoolrewards`. Your staked coins are never moved by
+delegating or leaving; leaving forfeits any unclaimed proportional share of the pool's
+pending reward pot, so claim first if eligible.
 
 **Approvals.** Each one names the site, then what moves: what you give, what you
 get, the fees, and anything left resting. Type `yes` (or `y`) to approve. Anything
