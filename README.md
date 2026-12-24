@@ -65,7 +65,12 @@ order takes the provider protocol's options, listed in `getCapabilities`: post o
 fill, and a take-back time from an hour to a week (a day without one). The key
 that signs an order's listing and the key that alone can take it back after its
 time are drawn from `maker.seed` in the daemon's directory; keep that file as you
-keep a wallet backup.
+keep a wallet backup. A site viewing a pair inverted may pass its display orientation
+(`display_base`/`display_quote`, `displayBase`/`displayQuote`, `display_pair`/`displayPair`,
+or `inverted`); the daemon validates it strictly against the canonical pair and derives
+the headline side, amount and price from the actual assets and amounts that move, falling
+back to stablecoin-quote orientation when no hint is given and exposing the matching
+`display` view on each `getOrders` entry.
 
 **Message signing and site-built transactions.** When a Sequentia Core wallet is
 configured, `signMessage` validates that the message is one line of printable text of
