@@ -33,7 +33,193 @@ const big = (v) => BigInt(v ?? 0);
 const ceilDiv = (a, b) => (a + b - 1n) / b;
 const hex = (b) => Buffer.from(b).toString('hex');
 const rev = (h) => String(h).match(/../g).reverse().join('');
-const isHex64 = (s) => /^[0-9a-f]{64}$/.test(String(s || ''));
+const isHex64 = (s) => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
+
+const FIAT_QUOTE_RANK = Object.freeze({
+  USDX: 1000,
+  EURX: 950,
+  USDC: 930,
+  'USDC.E': 925,
+  USDT: 920,
+  USD: 915,
+  FEEUSD: 910,
+  EURC: 905,
+  'EURC.E': 900,
+});
+
+function parsePositiveAtoms(raw, msg) {
+  if (typeof raw === 'bigint') {
+    if (raw > 0n) return raw;
+    throw new Error(msg);
+  }
+  if (typeof raw === 'number') {
+    if (Number.isSafeInteger(raw) && raw > 0) return BigInt(raw);
+    throw new Error(msg);
+  }
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) {
+    const v = BigInt(raw);
+    if (v > 0n) return v;
+  }
+  throw new Error(msg);
+}
+
+function normOrientationAsset(v) {
+  if (v === 'BTC') return 'BTC';
+  if (typeof v === 'string' && /^[0-9a-fA-F]{64}$/.test(v)) return v.toLowerCase();
+  return null;
+}
+
+function fiatQuoteRank(asset, meta) {
+  if (!meta || !asset || asset === 'BTC') return 0;
+  const tk = String(meta.ticker(asset) || '').toUpperCase();
+  return FIAT_QUOTE_RANK[tk] || 0;
+}
+
+function naturalInverted(base, quote, meta) {
+  return fiatQuoteRank(base, meta) > fiatQuoteRank(quote, meta);
+}
+
+// Resolves how an order's headline and Open orders view should orient its pair.
+// Any caller-supplied orientation hint (`display_base`/`display_quote`,
+// `displayBase`/`displayQuote`, `display_pair`/`displayPair`, or boolean `inverted`)
+// is validated strictly against the canonical `{ base, quote }` pair: spoofed,
+// partial, non-matching, or contradictory hints are ignored in favor of the
+// canonical pair. When no hint is supplied, falls back to natural fiat-stablecoin
+// quote orientation (for example, BTC / USDX when base is USDX).
+export function resolveDisplayOrientation({ base, quote, params, meta } = {}) {
+  const baseNorm = normOrientationAsset(base);
+  const quoteNorm = normOrientationAsset(quote);
+  const canonical = { base: baseNorm || base, quote: quoteNorm || quote, inverted: false, source: 'canonical' };
+  if (!baseNorm || !quoteNorm || baseNorm === quoteNorm) return canonical;
+
+  const matchPair = (db, dq) => {
+    const b = normOrientationAsset(db);
+    const q = normOrientationAsset(dq);
+    if (!b || !q) return null;
+    if (b === baseNorm && q === quoteNorm) return false;
+    if (b === quoteNorm && q === baseNorm) return true;
+    return null;
+  };
+
+  const p = params && typeof params === 'object' ? params : {};
+  const ignored = { base: baseNorm, quote: quoteNorm, inverted: false, source: 'ignored' };
+  const verdicts = [];
+
+  if (p.display_base !== undefined || p.display_quote !== undefined) {
+    const v = matchPair(p.display_base, p.display_quote);
+    if (v === null) return ignored;
+    verdicts.push(v);
+  }
+  if (p.displayBase !== undefined || p.displayQuote !== undefined) {
+    const v = matchPair(p.displayBase, p.displayQuote);
+    if (v === null) return ignored;
+    verdicts.push(v);
+  }
+  if (p.display_pair !== undefined) {
+    const v = p.display_pair && typeof p.display_pair === 'object' ? matchPair(p.display_pair.base, p.display_pair.quote) : null;
+    if (v === null) return ignored;
+    verdicts.push(v);
+  }
+  if (p.displayPair !== undefined) {
+    const v = p.displayPair && typeof p.displayPair === 'object' ? matchPair(p.displayPair.base, p.displayPair.quote) : null;
+    if (v === null) return ignored;
+    verdicts.push(v);
+  }
+  if (p.inverted !== undefined) {
+    if (typeof p.inverted !== 'boolean') return ignored;
+    verdicts.push(p.inverted);
+  }
+
+  if (verdicts.length > 0) {
+    const first = verdicts[0];
+    if (verdicts.some((v) => v !== first)) return ignored;
+    return {
+      base: first ? quoteNorm : baseNorm,
+      quote: first ? baseNorm : quoteNorm,
+      inverted: first,
+      source: 'hint',
+    };
+  }
+
+  const inv = naturalInverted(baseNorm, quoteNorm, meta);
+  return {
+    base: inv ? quoteNorm : baseNorm,
+    quote: inv ? baseNorm : quoteNorm,
+    inverted: inv,
+    source: inv ? 'natural' : 'canonical',
+  };
+}
+
+function fmtScaledBigInt(atoms, decimals) {
+  const a = BigInt(atoms);
+  if (decimals === 0) return a.toString();
+  const u = 10n ** BigInt(decimals);
+  const i = a / u;
+  const f = (a % u).toString().padStart(decimals, '0').replace(/0+$/, '');
+  return i.toString() + (f ? '.' + f : '');
+}
+
+// Formats the reciprocal of a canonical limit price (`priceAtoms` of canonical quote
+// per 10^basePrec atoms of canonical base) in viewQuote (canonical base) units per
+// whole viewBase (canonical quote). Exact when terminating; otherwise prefixed with
+// '~' and rounded conservatively (down for view sell, up for view buy).
+export function formatInvertedPrice(priceAtoms, { basePrec = 8, quotePrec = 8, viewSide = 'sell' } = {}) {
+  const p = big(priceAtoms);
+  if (p <= 0n) throw new Error('the price must be more than zero');
+  const bp = Number.isInteger(basePrec) && basePrec >= 0 && basePrec <= 18 ? basePrec : 8;
+  const qp = Number.isInteger(quotePrec) && quotePrec >= 0 && quotePrec <= 18 ? quotePrec : 8;
+  const roundUp = viewSide === 'buy';
+  const maxDecimals = Math.max(bp, 18);
+
+  let d = bp;
+  let num = 10n ** BigInt(qp + d);
+  let q = num / p;
+  let rem = num % p;
+
+  if (rem === 0n) {
+    return fmtScaledBigInt(q, d);
+  }
+
+  // Check whether the reciprocal terminates cleanly within maxDecimals (e.g. 1/64 = 0.015625)
+  // so exact finite decimals are never unnecessarily rounded.
+  let probeD = d;
+  let probeNum = num;
+  while (probeD < maxDecimals) {
+    probeD++;
+    probeNum *= 10n;
+    if (probeNum % p === 0n) {
+      return fmtScaledBigInt(probeNum / p, probeD);
+    }
+  }
+
+  if (q === 0n) {
+    // Sub-atom non-terminating reciprocal at basePrec: extend decimal places (capped at
+    // maxDecimals) so a positive price never renders as 0.
+    while (d < maxDecimals) {
+      d++;
+      num *= 10n;
+      q = num / p;
+      rem = num % p;
+      if (q >= 1000n) break;
+    }
+  }
+
+  if (q === 0n) {
+    return '<0.' + '0'.repeat(d - 1) + '1';
+  }
+  const rounded = roundUp ? q + 1n : q;
+  return '~' + fmtScaledBigInt(rounded, d);
+}
+
+function invertedPriceAtoms(priceAtoms, { basePrec = 8, quotePrec = 8, viewSide = 'sell' } = {}) {
+  const p = big(priceAtoms);
+  if (p <= 0n) return null;
+  const bp = Number.isInteger(basePrec) && basePrec >= 0 && basePrec <= 18 ? basePrec : 8;
+  const qp = Number.isInteger(quotePrec) && quotePrec >= 0 && quotePrec <= 18 ? quotePrec : 8;
+  const num = 10n ** BigInt(qp + bp);
+  const q = viewSide === 'buy' ? ceilDiv(num, p) : num / p;
+  return q > 0n ? q.toString() : null;
+}
 
 function concatBytes(...arrs) {
   let n = 0; for (const a of arrs) n += a.length;
@@ -232,11 +418,10 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
     const opts = readOrderOptions(params, type);
     if (quote === 'BTC' || base === 'BTC') throw new Error('a trade against BTC settles over Lightning, which this connector does not trade on yet; nothing moved');
     if (!isHex64(base) || !isHex64(quote) || base === quote) throw new Error('base and quote must be two different 64-hex asset ids');
-    const amount = big(params.amount);
-    if (amount <= 0n) throw new Error('the amount must be more than zero');
-    const price = type === 'limit' ? big(params.price) : null;
-    if (type === 'limit' && !(price > 0n)) throw new Error('a limit order needs its price');
-    const [bp] = await Promise.all([meta.precision(base), meta.precision(quote)]);
+    const amount = parsePositiveAtoms(params.amount, 'the amount must be more than zero');
+    const price = type === 'limit' ? parsePositiveAtoms(params.price, 'a limit order needs its price') : null;
+    const [bp, qp] = await Promise.all([meta.precision(base), meta.precision(quote)]);
+    const display = resolveDisplayOrientation({ base, quote, params, meta });
     const offers = await offersOf(base, quote);
     const plan = planTrade({ offers, base, quote, side, amount, price, basePrecision: bp, nowSec: Math.floor(Date.now() / 1000) });
     if (type === 'market' && !plan.slices.length) throw new Error('nothing on the book can be traded at this market right now');
@@ -259,17 +444,27 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
       if (held < v) throw new Error(`this wallet holds ${meta.fmt(a, held)} ${meta.ticker(a)}, and the trade with its fees needs ${meta.fmt(a, v)}`);
     }
     const t = (a) => meta.ticker(a), f = (a, v) => meta.fmt(a, v);
+    const viewBase = display.base;
+    const viewQuote = display.quote;
+    const viewSide = display.inverted ? (side === 'buy' ? 'sell' : 'buy') : side;
+    const partialUnrested = !rest && plan.baseLeft > 0n;
+    const viewAmount = display.inverted
+      ? (viewSide === 'sell' ? plan.gave + (rest ? rest.sellAtoms : 0n) : plan.got + (rest ? rest.wantAtoms : 0n))
+      : (partialUnrested ? plan.baseDone : amount);
+    const viewPriceText = type === 'limit'
+      ? (display.inverted ? formatInvertedPrice(price, { basePrec: bp, quotePrec: qp, viewSide }) : f(quote, price))
+      : null;
     const lines = [
-      `${side === 'buy' ? 'Buy' : 'Sell'} ${f(base, amount)} ${t(base)} ${type === 'limit' ? 'at ' + f(quote, price) + ' ' + t(quote) + ' each, or better' : 'at the market'}`,
-      `Market: ${t(base)} / ${t(quote)}  (${base.slice(0, 8)}… / ${quote.slice(0, 8)}…)`,
+      `${viewSide === 'buy' ? 'Buy' : 'Sell'} ${f(viewBase, viewAmount)} ${t(viewBase)} ${type === 'limit' ? 'at ' + viewPriceText + ' ' + t(viewQuote) + ' each, or better' : 'at the market'}`,
+      `Market: ${t(viewBase)} / ${t(viewQuote)}  (${viewBase.slice(0, 8)}… / ${viewQuote.slice(0, 8)}…)`,
       ...(plan.slices.length ? [`Takes ${plan.slices.length} order${plan.slices.length > 1 ? 's' : ''} on the book now:`, `  You give: ${f(plan.pay, plan.gave)} ${t(plan.pay)}`, `  You get:  ${f(plan.receive, plan.got)} ${t(plan.receive)}`,
         `  Fees:     ${f(payAsset, fillFee * BigInt(plan.slices.length))} ${t(payAsset)} (one transaction per order)`] : ['Takes nothing on the book now.']),
       ...(rest ? [`Rests on the book: sells ${f(rest.sell, rest.sellAtoms)} ${t(rest.sell)} for ${f(rest.want, rest.wantAtoms)} ${t(rest.want)}, funded now (fee ${f(rest.sell, restFee)} ${t(rest.sell)}),`,
         ...(opts.minFill != null ? [`  smallest fill ${f(rest.sell, rest.minLot)} ${t(rest.sell)}`] : []),
         `  filled by anyone at your price; what is left can be taken back after ${restsFor}${restsFor.startsWith('1 ') ? '' : 's'}`] : []),
-      ...(type === 'market' && plan.baseLeft > 0n ? [`The book holds only ${f(base, plan.baseDone)} ${t(base)} near the best price; the rest is not traded`] : []),
+      ...(partialUnrested ? [`The book holds only ${f(base, plan.baseDone)} ${t(base)} ${type === 'limit' ? 'at your price or better' : 'near the best price'}; the rest is not traded`] : []),
     ];
-    return { plan, rest, payAsset, fillFee, restFee, lines, base, quote, side, type, price, amount, opts };
+    return { plan, rest, payAsset, fillFee, restFee, lines, base, quote, side, type, price, amount, opts, display };
   }
 
   async function placeRest(p, origin) {
@@ -296,6 +491,7 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
     const offerPriv = keyOf('offer', id);
     const rec = {
       id, origin, at: Date.now(), market: { base: p.base, quote: p.quote }, side: p.side, price: String(p.price), base_amount: p.plan.baseLeft.toString(),
+      display_inverted: Boolean(p.display && p.display.inverted),
       sell: rest.sell, want: rest.want, sell_atoms: rest.sellAtoms.toString(), want_atoms: rest.wantAtoms.toString(), rate_num: rest.rateNum.toString(), rate_den: rest.rateDen.toString(),
       min_lot: rest.minLot.toString(), expiry, maker_prog: info.witness_program, maker_x: makerX, credit_address: credit, spk: plan.spkHex,
       offer_id: id, maker_pubkey: hex(secp256k1.getPublicKey(offerPriv, true)), txid: null, vout: null,
@@ -372,7 +568,10 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
       const p = await prepare(params);
       const ok = await approver.ask({ title: 'A site asks to trade', origin: ctx.origin, lines: p.lines });
       if (!ok) throw new Rejected();
-      const trade = { trade: seqob.randHex(12), at: Date.now(), origin: ctx.origin, market: { base: p.base, quote: p.quote }, side: p.side, type: p.type, kind: 'chain', order: null, fills: [] };
+      const trade = {
+        trade: seqob.randHex(12), at: Date.now(), origin: ctx.origin, market: { base: p.base, quote: p.quote }, side: p.side, type: p.type, kind: 'chain',
+        display_inverted: Boolean(p.display && p.display.inverted), order: null, fills: [],
+      };
       const failed = [];
       let filled = 0, gave = 0n, got = 0n;
       for (const s of p.plan.slices.slice(0, MAX_ORDERS_PER_TRADE)) {
@@ -390,8 +589,7 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
       let left = failedSlices.reduce((a, s) => a + (p.side === 'buy' ? s.filled : s.pays), 0n);
       if (left > 0n) {
         const tried = new Set(taken.map((s) => s.offerId));
-        const unit = 10n ** BigInt(await meta.precision(p.base));
-        let budget = p.type === 'limit' && p.side === 'buy' ? (left * p.price + unit - 1n) / unit : failedSlices.reduce((a, s) => a + s.pays, 0n);
+        let budget = failedSlices.reduce((a, s) => a + s.pays, 0n);
         let room = taken.length - filled;
         const bound = p.type === 'limit' ? p.price : worstPrice(p.plan, p.side, await meta.precision(p.base));
         for (let pass = 0; pass < 2 && left > 0n && room > 0 && budget > 0n && bound != null; pass++) {
@@ -431,9 +629,53 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
         const baseOf = (sellAtoms) => (rec.side === 'sell' ? sellAtoms : ceilDiv(sellAtoms * big(rec.rate_num), big(rec.rate_den)));
         const state = rec.withdrawn_txid ? 'withdrawn' : (!rec.txid || !rec.posted_at) ? 'placing' : pr.holds === 0n ? (pr.final ? 'filled' : 'filling') : 'open';
         const canTakeBack = !rec.withdrawn_txid && pr.holds > 0n && !!rec.txid && rec.vout != null && lock.known && lock.open;
+        const canonBase = rec.market.base;
+        const canonQuote = rec.market.quote;
+        const [bp, qp] = await Promise.all([meta.precision(canonBase), meta.precision(canonQuote)]);
+        const canonFilled = rec.side === 'sell' ? pr.filled : (baseOf(pr.filled) > big(rec.base_amount) ? big(rec.base_amount) : baseOf(pr.filled));
+        const displayInverted = typeof rec.display_inverted === 'boolean'
+          ? rec.display_inverted
+          : naturalInverted(canonBase, canonQuote, meta);
+        let display;
+        if (!displayInverted) {
+          display = {
+            inverted: false,
+            market: { base: canonBase, quote: canonQuote },
+            side: rec.side,
+            amount: rec.base_amount,
+            filled: canonFilled.toString(),
+            price: rec.price,
+            price_text: big(rec.price) > 0n ? meta.fmt(canonQuote, big(rec.price)) : null,
+          };
+        } else {
+          const dSide = rec.side === 'buy' ? 'sell' : 'buy';
+          const dAmount = dSide === 'sell' ? big(rec.sell_atoms) : big(rec.want_atoms);
+          let dFilled;
+          if (dSide === 'sell') {
+            dFilled = pr.filled > dAmount ? dAmount : pr.filled;
+          } else {
+            const credited = pr.credited > 0n
+              ? pr.credited
+              : (pr.filled > 0n ? ceilDiv(pr.filled * big(rec.rate_num), big(rec.rate_den)) : 0n);
+            dFilled = credited > dAmount ? dAmount : credited;
+            if (pr.holds > 0n && dFilled >= dAmount) {
+              dFilled = dAmount > 0n ? dAmount - 1n : 0n;
+            }
+          }
+          const recPrice = big(rec.price);
+          display = {
+            inverted: true,
+            market: { base: canonQuote, quote: canonBase },
+            side: dSide,
+            amount: dAmount.toString(),
+            filled: dFilled.toString(),
+            price: recPrice > 0n ? invertedPriceAtoms(recPrice, { basePrec: bp, quotePrec: qp, viewSide: dSide }) : null,
+            price_text: recPrice > 0n ? formatInvertedPrice(recPrice, { basePrec: bp, quotePrec: qp, viewSide: dSide }) : null,
+          };
+        }
         orders.push({
           order: rec.id, market: rec.market, side: rec.side, price: rec.price, at: rec.at, amount: rec.base_amount,
-          filled: (rec.side === 'sell' ? pr.filled : baseOf(pr.filled) > big(rec.base_amount) ? big(rec.base_amount) : baseOf(pr.filled)).toString(),
+          filled: canonFilled.toString(),
           holds: pr.holds.toString(), sell: rec.sell, state, settled: pr.final,
           take_back_from: rec.expiry,
           take_back_from_text: isTimeLock(rec.expiry) ? new Date(rec.expiry * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'block ' + rec.expiry,
@@ -441,6 +683,7 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
           withdrawn_txid: rec.withdrawn_txid || null,
           fills: pr.fills,
           note: rec.post_error || (canTakeBack ? 'its time has run out' : null),
+          display,
         });
       }
       const trades = [];
@@ -451,8 +694,19 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
           const last = recs[recs.length - 1];
           fills.push({ ...f, state: last && last.state === 'final' ? 'settled' : 'sent' });
         }
+        if (typeof t.display_inverted !== 'boolean') {
+          await Promise.all([meta.precision(t.market.base), meta.precision(t.market.quote)]);
+        }
+        const tradeInverted = typeof t.display_inverted === 'boolean'
+          ? t.display_inverted
+          : naturalInverted(t.market.base, t.market.quote, meta);
         trades.push({ trade: t.trade, at: t.at, market: t.market, side: t.side, type: t.type, kind: t.kind, order: t.order,
-          state: fills.length && fills.every((f) => f.state === 'settled') ? 'settled' : 'sent', fills });
+          state: fills.length && fills.every((f) => f.state === 'settled') ? 'settled' : 'sent', fills,
+          display: {
+            inverted: tradeInverted,
+            market: tradeInverted ? { base: t.market.quote, quote: t.market.base } : { base: t.market.base, quote: t.market.quote },
+            side: tradeInverted ? (t.side === 'buy' ? 'sell' : 'buy') : t.side,
+          } });
       }
       return { orders, trades };
     },
