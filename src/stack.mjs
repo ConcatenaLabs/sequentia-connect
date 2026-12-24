@@ -331,6 +331,13 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
     const raw = String((err && err.message) || err || '');
     const code = err && err.code;
     log(`staking ${op} failed: ${raw}`);
+    const partialMatch = raw.match(/(\d+)\s+of\s+(\d+)\s+transactions\s+were\s+sent/i);
+    if (partialMatch) {
+      return codedError(
+        'STAKING_STATE_CHANGED',
+        `${partialMatch[1]} of ${partialMatch[2]} staking transactions were already broadcast before a later transaction was refused; check delegation state before retrying`,
+      );
+    }
     if (code === -32601 || /method not found|con_pos|proof-of-stake.*not enabled/i.test(raw)) {
       return codedError('STAKING_UNAVAILABLE', 'staking is not available on this Sequentia Core node');
     }
@@ -375,22 +382,39 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
     finally { stakingBusy = false; }
   }
 
+  const activeBuildTxids = new Set();
+
+  async function dropActiveBuilds() {
+    if (!core || !activeBuildTxids.size) return;
+    const txids = [...activeBuildTxids];
+    activeBuildTxids.clear();
+    await core.wcall('dropbuilt', [txids]).catch(() => {});
+  }
+
   async function tryBuildOnly(command, rpcArgs) {
     try {
       const built = await core.wcall('buildonly', [command, rpcArgs]);
-      if (!built || typeof built !== 'object' || !Array.isArray(built.transactions) || !built.transactions.length) {
+      const rawTxs = built && typeof built === 'object' && Array.isArray(built.transactions) ? built.transactions : null;
+      const dropMalformed = async () => {
+        if (!rawTxs) return;
+        const ids = rawTxs.map((t) => (t && typeof t.txid === 'string' && t.txid ? t.txid : null)).filter(Boolean);
+        if (ids.length) await core.wcall('dropbuilt', [ids]).catch(() => {});
+      };
+      if (!rawTxs || !rawTxs.length) {
         throw new Error(`buildonly ${command} returned an invalid build`);
       }
       const txids = [];
       const hexes = [];
-      for (const tx of built.transactions) {
-        if (!tx || typeof tx.txid !== 'string' || typeof tx.hex !== 'string') {
+      for (const tx of rawTxs) {
+        if (!tx || typeof tx.txid !== 'string' || !tx.txid || typeof tx.hex !== 'string' || !tx.hex) {
+          await dropMalformed();
           throw new Error(`buildonly ${command} returned an incomplete transaction`);
         }
         txids.push(tx.txid);
         hexes.push(tx.hex);
       }
-      return { result: built.result && typeof built.result === 'object' ? built.result : {}, transactions: built.transactions, txids, hexes };
+      for (const id of txids) activeBuildTxids.add(id);
+      return { result: built.result && typeof built.result === 'object' ? built.result : {}, transactions: rawTxs, txids, hexes };
     } catch (e) {
       if (e && (e.code === -32601 || /method not found/i.test(String(e.message || '')))) return null;
       throw e;
@@ -589,7 +613,7 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
               const parts = [];
               if (auth.amountAtoms != null) parts.push(`${formatAtoms8(auth.amountAtoms)} ${tk}`);
               if (auth.feeAtoms != null) parts.push(`fee: ${formatAtoms8(auth.feeAtoms)} ${tk}`);
-              if (parts.length) lines.push(`Authorization payment: ${parts.join(' (')}${parts.length > 1 ? ')' : ''}`);
+              if (parts.length) lines.push(`Authorization payment (to your own staker key): ${parts.join(' (')}${parts.length > 1 ? ')' : ''}`);
             }
             if (feeAtoms != null) {
               if (built.transactions.length > 1) {
@@ -631,6 +655,7 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
             if (built) {
               await core.wcall('sendbuilt', [built.hexes]);
               sent = true;
+              for (const id of built.txids) activeBuildTxids.delete(id);
               res = built.result;
             } else {
               res = await core.wcall('delegatestake', rpcArgs);
@@ -639,7 +664,10 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
             throw mapStakingRpcError(e, 'delegateToPool');
           }
         } finally {
-          if (built && !sent) await core.wcall('dropbuilt', [built.txids]).catch(() => {});
+          if (built && !sent) {
+            for (const id of built.txids) activeBuildTxids.delete(id);
+            await core.wcall('dropbuilt', [built.txids]).catch(() => {});
+          }
         }
 
         const txid = (res && typeof res.txid === 'string' && res.txid)
@@ -729,6 +757,7 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
           if (built) {
             await core.wcall('sendbuilt', [built.hexes]);
             sent = true;
+            for (const id of built.txids) activeBuildTxids.delete(id);
             res = built.result;
           } else {
             res = await core.wcall('undelegatestake', rpcArgs);
@@ -737,7 +766,10 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
           throw mapStakingRpcError(e, 'undelegatePool');
         }
       } finally {
-        if (built && !sent) await core.wcall('dropbuilt', [built.txids]).catch(() => {});
+        if (built && !sent) {
+          for (const id of built.txids) activeBuildTxids.delete(id);
+          await core.wcall('dropbuilt', [built.txids]).catch(() => {});
+        }
       }
 
       const txid = (res && typeof res.txid === 'string' && res.txid)
@@ -901,7 +933,7 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
   };
 
   return {
-    meta, market: mkt, methods,
+    meta, market: mkt, methods, dropActiveBuilds,
     async handle(method, params, ctx) {
       if (!methods.includes(method)) throw new Error(`this wallet does not serve ${method}`);
       if (!SILENT_NO_SESSION.has(method) && !ctx.connected) throw notConnected();

@@ -451,7 +451,7 @@ test('delegateToPool validates on-curve pubkeys, uses buildonly/sendbuilt/dropbu
     assert.match(p1, new RegExp(`Target pool signer: ${POOL_1}`));
     assert.match(p1, /Staked weight: 50 tSEQ/);
     assert.match(p1, /Delegation record: 0\.001 tSEQ/);
-    assert.match(p1, /Authorization payment: 0\.001003 tSEQ \(fee: 0\.000002 tSEQ\)/);
+    assert.match(p1, /Authorization payment \(to your own staker key\): 0\.001003 tSEQ \(fee: 0\.000002 tSEQ\)/);
     assert.match(p1, /Total network fees \(2 txs\): 0\.000005 tSEQ/);
     assert.match(p1, /Note: delegation counts once confirmed/);
     assert.deepEqual(buildCalls[0], ['delegatestake', [POOL_1, null, CTRL_A]]);
@@ -843,6 +843,87 @@ test('staking RPC errors are mapped to standard codes and never leak raw multi-k
       (e) => e.code === 'STAKING_UNAVAILABLE' && !e.message.includes('/home/user') && !e.message.includes(CTRL_A),
     );
     assert.equal(h.shown(), '');
+  } finally {
+    h.close();
+  }
+});
+
+test('dropActiveBuilds releases in-flight builds on shutdown, malformed buildonly cleans up txids, and partial broadcast errors are preserved', async () => {
+  const dropCalls = [];
+  let buildMode = 'normal';
+  let sendPartial = false;
+
+  const h = makeHarness({
+    delegations: [{ controller: CTRL_A, signer: CTRL_A, delegated: false, weight: 5000000000 }],
+    onWcall: async (m, params) => {
+      if (m === 'buildonly') {
+        if (buildMode === 'malformed') {
+          return {
+            result: { txid: TXID_1 },
+            transactions: [
+              { txid: AUTH_TXID, hex: '0200auth', fee: '0.00000200', inputs: [], outputs: [] },
+              { txid: TXID_1, fee: '0.00000300', inputs: [], outputs: [] }, // missing hex
+            ],
+          };
+        }
+        return {
+          result: { txid: TXID_1, authorization_txid: AUTH_TXID, controller: CTRL_A, signer: POOL_1, record_amount: '0.00100000' },
+          transactions: [
+            { txid: AUTH_TXID, hex: '0200auth', fee: '0.00000200', inputs: [], outputs: [] },
+            { txid: TXID_1, hex: '0200join', fee: '0.00000300', inputs: [], outputs: [] },
+          ],
+        };
+      }
+      if (m === 'sendbuilt') {
+        if (sendPartial) {
+          throw Object.assign(
+            new Error(`1 of 2 transactions were sent (${AUTH_TXID}); transaction ${TXID_1} was not sent: fee-rules /home/secret`),
+            { code: -25 },
+          );
+        }
+        return { sent: [AUTH_TXID, TXID_1] };
+      }
+      if (m === 'dropbuilt') {
+        dropCalls.push(params[0]);
+        return { dropped: params[0].length };
+      }
+      return undefined;
+    },
+  });
+
+  try {
+    // 1. Malformed buildonly response still triggers best-effort dropbuilt on its txids before throwing.
+    buildMode = 'malformed';
+    await assert.rejects(
+      () => h.stack.handle('delegateToPool', { signer: POOL_1 }, h.ctx),
+      (e) => e.code === 'STAKING_UNAVAILABLE',
+    );
+    assert.deepEqual(dropCalls, [[AUTH_TXID, TXID_1]]);
+
+    // 2. Shutdown dropActiveBuilds() drops an in-flight build while the approval prompt is waiting.
+    buildMode = 'normal';
+    const pendingP = h.stack.handle('delegateToPool', { signer: POOL_1 }, h.ctx);
+    await h.nextPrompt(0);
+    await h.stack.dropActiveBuilds();
+    assert.deepEqual(dropCalls[1], [AUTH_TXID, TXID_1]);
+    // Calling dropActiveBuilds() again is a no-op once cleared.
+    await h.stack.dropActiveBuilds();
+    assert.equal(dropCalls.length, 2);
+    h.say('no');
+    await assert.rejects(() => pendingP, (e) => e.code === 'rejected');
+    const mark = h.shown().length;
+
+    // 3. Partial-broadcast sendbuilt refusal preserves the count warning without leaking internal details.
+    sendPartial = true;
+    const partialP = h.stack.handle('delegateToPool', { signer: POOL_1 }, h.ctx);
+    await h.nextPrompt(mark);
+    h.say('yes');
+    await assert.rejects(
+      () => partialP,
+      (e) => e.code === 'STAKING_STATE_CHANGED'
+        && /1 of 2 staking transactions were already broadcast/.test(e.message)
+        && !e.message.includes('/home/secret'),
+    );
   } finally {
     h.close();
   }
