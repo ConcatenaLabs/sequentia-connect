@@ -18,7 +18,7 @@ import path from 'node:path';
 import { planTrade, restTerms, orderProgress, readOrderOptions, withMinFill, worstPrice, fallThrough, MAX_ORDERS_PER_TRADE } from '../vendor/market-plan.js';
 import { planPlaceOrder, postExisting, planRefund } from '../vendor/covenant-order.js';
 import { orderExpiryTime, isTimeLock, lockState } from '../vendor/covenant-flow.js';
-import { leafHash, serializeExplicitTx, verifyAgainstSPK, bytesToHex, hexToBytes } from '../vendor/covenant.js';
+import { leafHash, serializeExplicitTx, deriveTaptreeForSpk, bytesToHex, hexToBytes } from '../vendor/covenant.js';
 import { secp256k1, schnorr, sha256 } from '../vendor/btc.js';
 import * as seqob from '../vendor/seqob.js';
 import { amountToAtoms, atomsToDecimalString } from './rpc.mjs';
@@ -251,7 +251,7 @@ const TAP_SIGHASH_TAG = sha256(new TextEncoder().encode('TapSighash/elements'));
 // Builds and signs the single-input Elements Tapscript REFUND transaction reclaiming
 // an expired resting-order covenant UTXO back to `destSpkHex`, paying `feeAtoms` in
 // the locked asset itself.
-export function buildRefundTx({ order, txid, vout, lockedAtoms, feeAtoms, destSpkHex, genesisHex, refundPriv }) {
+export function buildRefundTx({ order, txid, vout, lockedAtoms, feeAtoms, destSpkHex, genesisHex, refundPriv, spkHex }) {
   const locked = big(lockedAtoms), fee = big(feeAtoms);
   const txidNorm = String(txid || '').toLowerCase();
   const genesisNorm = String(genesisHex || '').toLowerCase();
@@ -261,7 +261,7 @@ export function buildRefundTx({ order, txid, vout, lockedAtoms, feeAtoms, destSp
   if (fee <= 0n || locked <= fee) throw new Error('what is left of this order is worth less than the fee to take it back');
   const destScript = hexToBytes(String(destSpkHex || '').toLowerCase());
   if (!destScript.length) throw new Error('refund destination script cannot be empty');
-  const recipe = planRefund(order, { txid: txidNorm, vout, locked });
+  const recipe = planRefund(order, { txid: txidNorm, vout, locked, ...(spkHex ? { spkHex } : {}) });
   const spkBytes = hexToBytes(recipe.covenantSpkHex);
   const assetWire = hexToBytes(recipe.covenantAsset);
   if (assetWire.length !== 32) throw new Error('covenant asset must be 32 bytes');
@@ -774,7 +774,7 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
         rateNum: big(rec.rate_num), rateDen: big(rec.rate_den), minLot: big(rec.min_lot),
         expiryLocktime: rec.expiry, makerProg: rec.maker_prog, makerVer: 1, makerX,
       };
-      verifyAgainstSPK(order, spkHex);
+      deriveTaptreeForSpk(order, spkHex, false);
       let destSpkHex = isHex64(rec.maker_prog) ? '5120' + rec.maker_prog : null;
       if (!destSpkHex) {
         const addr = rec.credit_address || await core.wcall('getnewaddress', ['sequentia-connect refund', 'bech32m']);
@@ -797,7 +797,7 @@ export function market({ core, relay, seqobCli, datadir, meta, log = () => {} })
       const genesisHex = await core.ncall('getblockhash', [0]);
       const built = buildRefundTx({
         order, txid: utxoTxid, vout: utxoVout, lockedAtoms, feeAtoms: fee,
-        destSpkHex, genesisHex, refundPriv,
+        destSpkHex, genesisHex, refundPriv, spkHex,
       });
       const refundTxid = await core.ncall('sendrawtransaction', [built.rawHex]);
       const s2 = load();

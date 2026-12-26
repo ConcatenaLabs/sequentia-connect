@@ -14,7 +14,7 @@ import { assetMeta } from '../src/stack.mjs';
 import { terminalApprover } from '../src/approve.mjs';
 import { atomsToDecimalString, amountToAtoms } from '../src/rpc.mjs';
 import { schnorr } from '../vendor/btc.js';
-import { hexToBytes, bytesToHex, leafHash, NUMS } from '../vendor/covenant.js';
+import { hexToBytes, bytesToHex, leafHash, deriveTaptree, deriveLegacyTaptree, NUMS } from '../vendor/covenant.js';
 import { verifyOffer } from '../vendor/seqob.js';
 
 const ORIGIN = 'https://sequentiatestnet.com';
@@ -800,4 +800,33 @@ test('inverted order headlines match You give / You get, ignore spoofed hints, a
     await new Promise((r) => env.relaySrv.close(r));
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('buildRefundTx reclaims both guarded and pre-upgrade legacy covenants using matching control blocks', () => {
+  const refundPriv = new Uint8Array(32).fill(7);
+  const makerX = bytesToHex(schnorr.getPublicKey(refundPriv));
+  const order = {
+    assetA: BASE, assetB: QUOTE,
+    rateNum: 100n, rateDen: 1000n, minLot: 10n,
+    expiryLocktime: 1_700_003_600,
+    makerProg: MAKER_PROG, makerVer: 1, makerX,
+  };
+  const guarded = deriveTaptree(order);
+  const legacy = deriveLegacyTaptree(order);
+  assert.notEqual(bytesToHex(guarded.scriptPubKey), bytesToHex(legacy.scriptPubKey));
+  assert.notEqual(bytesToHex(guarded.refundControlBlock), bytesToHex(legacy.refundControlBlock));
+
+  const txGuarded = buildRefundTx({
+    order, txid: '11'.repeat(32), vout: 0, lockedAtoms: 10000n, feeAtoms: 500n,
+    destSpkHex: '5120' + MAKER_PROG, genesisHex: GENESIS, refundPriv,
+    spkHex: bytesToHex(guarded.scriptPubKey),
+  });
+  const txLegacy = buildRefundTx({
+    order, txid: '11'.repeat(32), vout: 0, lockedAtoms: 10000n, feeAtoms: 500n,
+    destSpkHex: '5120' + MAKER_PROG, genesisHex: GENESIS, refundPriv,
+    spkHex: bytesToHex(legacy.scriptPubKey),
+  });
+  assert.ok(txGuarded.rawHex.includes(bytesToHex(guarded.refundControlBlock)));
+  assert.ok(txLegacy.rawHex.includes(bytesToHex(legacy.refundControlBlock)));
+  assert.notEqual(txGuarded.sighash, txLegacy.sighash);
 });

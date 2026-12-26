@@ -32,7 +32,7 @@
 // module builds and byte-verifies everything that helper consumes.
 // ---------------------------------------------------------------------------
 
-import { deriveTaptree, verifyAgainstSPK, planFill, ceilPrice, bytesToHex, hexToBytes, NUMS, LOCKTIME_THRESHOLD } from './covenant.js';
+import { deriveTaptree, deriveLegacyTaptree, deriveTaptreeForSpk, verifyAgainstSPK, planFill, ceilPrice, bytesToHex, hexToBytes, NUMS, LOCKTIME_THRESHOLD } from './covenant.js';
 import { buildCovenantOffer, leafProductFits } from './covenant-flow.js';
 
 // --- CovenantTerms (seqob.v1.Offer field 23) <-> Order ----------------------
@@ -264,7 +264,9 @@ export async function settleFill(matched, hooks){
   status('Verifying the resting order…');
   let onchainSpk = null;
   if (hooks.fetchUtxoSpk){
-    try { onchainSpk = await hooks.fetchUtxoSpk(pickCt(matched)._txid, pickCt(matched)._vout); } catch {}
+    try { onchainSpk = await hooks.fetchUtxoSpk(pickCt(matched)._txid, pickCt(matched)._vout); }
+    catch (e) { throw new Error(`could not verify covenant output on-chain: ${e && e.message ? e.message : e}`); }
+    if (!onchainSpk) throw new Error('could not verify covenant output on-chain: funded scriptPubKey unavailable');
   }
   // The locked amount is read from the coin, never taken on the relay's word. An order the relay
   // re-pointed at its remainder after a partial fill can still advertise its earlier size, and a
@@ -303,10 +305,15 @@ function pickCt(matched){ return orderFromCovenantTerms(matched.covenant || matc
 // Returns every byte-exact field the refund tx needs: the covenant scriptPubKey
 // (the sighash prevout), the REFUND leaf, its control block, and the CLTV expiry.
 export function planRefund(order, utxo){
-  const tap = deriveTaptree(order);
+  if (!utxo || typeof utxo.vout !== 'number' || !Number.isInteger(utxo.vout) || utxo.vout < 0 || utxo.vout >= 0x40000000)
+    throw new Error(`invalid refund outpoint vout ${utxo && utxo.vout}`);
+  const spk = (utxo && (utxo.spkHex || utxo.spk)) || order.spkHex;
+  const tap = spk
+    ? deriveTaptreeForSpk(order, spk, true).tap
+    : (order.legacyFillLeaf ? deriveLegacyTaptree(order) : deriveTaptree(order));
   return {
     covenantTxid: utxo.txid,
-    covenantVout: (utxo.vout >>> 0),
+    covenantVout: utxo.vout,
     covenantAsset: hexOf(order.assetA),
     covenantLocked: String(BigInt(utxo.locked)),
     covenantSpkHex: bytesToHex(tap.scriptPubKey),
