@@ -37,6 +37,7 @@ export function hexToBytes(h){
   if (h == null) return new Uint8Array(0);
   if (typeof h !== 'string') return Uint8Array.from(h);
   if (h.length % 2) throw new Error('odd hex length');
+  if (h.length && !/^[0-9a-fA-F]+$/.test(h)) throw new Error('invalid hex');
   const a = new Uint8Array(h.length/2);
   for (let i=0;i<a.length;i++) a[i] = parseInt(h.substr(i*2,2),16);
   return a;
@@ -64,7 +65,7 @@ const OP_IF = 0x63, OP_ELSE = 0x67, OP_ENDIF = 0x68, OP_VERIFY = 0x69;
 const OP_DROP = 0x75, OP_DUP = 0x76, OP_NIP = 0x77, OP_ROT = 0x7b, OP_SWAP = 0x7c;
 const OP_EQUAL = 0x87, OP_EQUALVERIFY = 0x88, OP_1ADD = 0x8b, OP_ADD = 0x93, OP_LESSTHAN = 0x9f;
 const OP_CHECKSIG = 0xac, OP_CHECKLOCKTIMEVERIFY = 0xb1;
-const OP_INSPECTINPUTVALUE = 0xc9, OP_INSPECTINPUTSCRIPTPUBKEY = 0xca;
+const OP_INSPECTINPUTVALUE = 0xc9, OP_INSPECTINPUTSCRIPTPUBKEY = 0xca, OP_INSPECTINPUTISSUANCE = 0xcc;
 const OP_PUSHCURRENTINPUTINDEX = 0xcd, OP_INSPECTOUTPUTASSET = 0xce;
 const OP_INSPECTOUTPUTVALUE = 0xcf, OP_INSPECTOUTPUTSCRIPTPUBKEY = 0xd1;
 const OP_INSPECTNUMOUTPUTS = 0xd5;
@@ -140,10 +141,7 @@ export function checkLeafTerms(rateNum, rateDen, minLot){
   }
 }
 
-// buildFillLeaf: the permissionless FILL tapscript for one resting order.
-// assetA/assetB are 32-byte INTERNAL-order asset ids; makerProg is the 32-byte
-// v1-taproot maker credit witness program.
-export function buildFillLeaf(assetA, assetB, rateNum, rateDen, minLot, makerProg, makerVer = 1){
+function buildFillLeafScript(assetA, assetB, rateNum, rateDen, minLot, makerProg, makerVer = 1, guardIssuance = true){
   assetA = hexToBytes(assetA); assetB = hexToBytes(assetB); makerProg = hexToBytes(makerProg);
   rateNum = BigInt(rateNum); rateDen = BigInt(rateDen); minLot = BigInt(minLot);
   if (assetA.length !== 32 || assetB.length !== 32) throw new Error('assetA/assetB must be 32 bytes');
@@ -153,6 +151,12 @@ export function buildFillLeaf(assetA, assetB, rateNum, rateDen, minLot, makerPro
   if (makerProg.length !== 32) throw new Error('makerProg must be 32 bytes for a v1 taproot payout');
 
   const s = new ScriptBuilder();
+  if (guardIssuance){
+    // Refuse any asset issuance or reissuance on this covenant input:
+    // OP_INSPECTINPUTISSUANCE pushes empty bytes (OP_0) iff the input carries
+    // no issuance, and ends with a 32-byte blinding nonce when it does.
+    s.ops(OP_PUSHCURRENTINPUTINDEX, OP_INSPECTINPUTISSUANCE, OP_0, OP_EQUALVERIFY);
+  }
   // locked = this covenant input's own value (must be explicit).
   s.ops(OP_PUSHCURRENTINPUTINDEX, OP_INSPECTINPUTVALUE);   // [locked8, prefix]
   s.ops(OP_1, OP_EQUALVERIFY);                             // [locked8]
@@ -194,6 +198,20 @@ export function buildFillLeaf(assetA, assetB, rateNum, rateDen, minLot, makerPro
   s.raw(CREDIT_IDX); s.ops(OP_INSPECTOUTPUTVALUE, OP_1, OP_EQUALVERIFY);
   s.ops(OP_SWAP, OP_GREATERTHANOREQUAL64);
   return s.bytes();
+}
+
+// buildFillLeaf: the permissionless FILL tapscript for one resting order.
+// assetA/assetB are 32-byte INTERNAL-order asset ids; makerProg is the 32-byte
+// v1-taproot maker credit witness program.
+export function buildFillLeaf(assetA, assetB, rateNum, rateDen, minLot, makerProg, makerVer = 1){
+  return buildFillLeafScript(assetA, assetB, rateNum, rateDen, minLot, makerProg, makerVer, true);
+}
+
+// buildLegacyFillLeaf: the pre-issuance-guard FILL tapscript (without the
+// leading OP_INSPECTINPUTISSUANCE check), solely for refunding or recovering
+// orders already funded under that leaf.
+export function buildLegacyFillLeaf(assetA, assetB, rateNum, rateDen, minLot, makerProg, makerVer = 1){
+  return buildFillLeafScript(assetA, assetB, rateNum, rateDen, minLot, makerProg, makerVer, false);
 }
 
 // An order's REFUND lock (expiry_locktime) is an absolute lock as CLTV reads it:
@@ -245,13 +263,30 @@ function tweakOutputKey(internalX, root){
   return { outKey: bigToBytesBE(x, 32), negated: (y & 1n) ? 1 : 0 };
 }
 
+// spkMatcher tests many candidate taptrees against one output: the wallet looking for its own
+// order whose record is gone (covenant-recovery.js). The output's point less the internal key is
+// computed once; each candidate then costs its root and one multiplication of the base point,
+// against two of deriveTaptree's lifts, multiplications and conversions.
+//   matches(fillLeafHash, refundLeafHash) -> true when that taptree pays this output
+export function spkMatcher(spkHex, internalKey = NUMS){
+  const spk = hexToBytes(spkHex);
+  if (spk.length !== 34 || spk[0] !== OP_1 || spk[1] !== 0x20) throw new Error('not a taproot output: ' + spkHex);
+  const P = schnorr.utils.lift_x(bytesToBigBE(internalKey));
+  const Q = schnorr.utils.lift_x(bytesToBigBE(spk.slice(2)));
+  const T = [Q.subtract(P), Q.negate().subtract(P)];
+  return (fillH, refundH) => {
+    let lo = fillH, hi = refundH;
+    if (cmp(hi, lo) < 0){ const t = lo; lo = hi; hi = t; }
+    const root = taggedHash('TapBranch/elements', lo, hi);
+    const t = schnorr.Point.Fn.create(bytesToBigBE(taggedHash('TapTweak/elements', internalKey, root)));
+    const R = schnorr.Point.BASE.multiply(t);
+    return R.equals(T[0]) || R.equals(T[1]);
+  };
+}
+
 // --- Order / taptree --------------------------------------------------------
 
-// deriveTaptree builds the {FILL, REFUND} taptree, Merkle root, tweaked output
-// key, scriptPubKey, and the FILL control block — mirroring order_taptree /
-// Order.Derive exactly (leaf order [fill, refund], TapBranch over the two leaf
-// hashes sorted ascending, TapTweak/elements over internal_key||root).
-export function deriveTaptree(order){
+function deriveTaptreeWithFill(order, fillBuilder){
   const {
     assetA, assetB, rateNum, rateDen, makerProg, minLot,
     expiryLocktime, makerX,
@@ -259,7 +294,7 @@ export function deriveTaptree(order){
   const makerVer = order.makerVer == null ? 1 : order.makerVer;
   const internalKey = order.internalKey ? hexToBytes(order.internalKey) : NUMS;
 
-  const fill = buildFillLeaf(assetA, assetB, rateNum, rateDen, minLot, makerProg, makerVer);
+  const fill = fillBuilder(assetA, assetB, rateNum, rateDen, minLot, makerProg, makerVer);
   const refund = buildRefundLeaf(expiryLocktime, makerX);
   const fillH = leafHash(fill);
   const refundH = leafHash(refund);
@@ -289,6 +324,38 @@ export function deriveTaptree(order){
     // FILL is introspection-driven: witness is just [leaf, control_block].
     fillWitness: [fill, controlBlock],
   };
+}
+
+// deriveTaptree builds the {FILL, REFUND} taptree, Merkle root, tweaked output
+// key, scriptPubKey, and the FILL control block — mirroring order_taptree /
+// Order.Derive exactly (leaf order [fill, refund], TapBranch over the two leaf
+// hashes sorted ascending, TapTweak/elements over internal_key||root).
+export function deriveTaptree(order){
+  return deriveTaptreeWithFill(order, buildFillLeaf);
+}
+
+// deriveLegacyTaptree builds the pre-issuance-guard {FILL, REFUND} taptree,
+// solely for refunding or recovering orders already funded under that leaf.
+export function deriveLegacyTaptree(order){
+  return deriveTaptreeWithFill(order, buildLegacyFillLeaf);
+}
+
+// deriveTaptreeForSpk re-derives the exact {FILL, REFUND} taptree that pays
+// `onchainSpk` for maker refunding/recovery: checks the NUMS internal key, tries
+// the issuance-guarded taptree first, then the pre-issuance-guard legacy tree,
+// and throws if neither reproduces `onchainSpk`.
+export function deriveTaptreeForSpk(order, onchainSpk, makerCancellableOK = false){
+  const spk = hexToBytes(onchainSpk);
+  if (spk.length !== 34 || spk[0] !== OP_1 || spk[1] !== 0x20)
+    throw new Error(`not a v1 taproot scriptPubKey: ${bytesToHex(spk)}`);
+  const internalKey = order.internalKey ? hexToBytes(order.internalKey) : NUMS;
+  if (!makerCancellableOK && !eq(internalKey, NUMS))
+    throw new Error('non-NUMS internal key: order is maker-cancellable (key-path rug risk); reject unless explicitly allowed');
+  const guarded = deriveTaptree(order);
+  if (eq(guarded.scriptPubKey, spk)) return { tap: guarded, legacyFillLeaf: false };
+  const legacy = deriveLegacyTaptree(order);
+  if (eq(legacy.scriptPubKey, spk)) return { tap: legacy, legacyFillLeaf: true };
+  throw new Error(`reconstructed spk ${bytesToHex(guarded.scriptPubKey)} != on-chain spk ${bytesToHex(spk)}`);
 }
 
 // verifyAgainstSPK is the trustless check a taker MUST run before filling: it
@@ -365,7 +432,7 @@ export function orderFromTerms(t){
   return {
     assetA: g('asset_a','assetA'), assetB: g('asset_b','assetB'),
     rateNum: BigInt(g('rate_num','rateNum') ?? 0), rateDen: BigInt(g('rate_den','rateDen') ?? 0),
-    makerProg: g('maker_prog','makerProg'), makerVer: Number(g('maker_prog_ver','makerProgVer') ?? 1) || 1,
+    makerProg: g('maker_prog','makerProg'), makerVer: Number(g('maker_prog_ver','makerProgVer') ?? 1),
     minLot: BigInt(g('min_lot','minLot') ?? 0),
     expiryLocktime: g('expiry_locktime','expiryLocktime'),
     makerX: g('maker_x','makerX'),
@@ -380,9 +447,12 @@ export function explicitOutput(asset, value, script){
 }
 
 // checkFill judges `outs` as the FILL leaf of `order` spent at input k, the
-// order's output holding `locked` atoms of asset A. It returns what the leaf
-// read when its script succeeds, and throws naming the failing step otherwise,
-// in the leaf's own order (see CheckFill in seqdex pkg/covenant/fills.go).
+// order's output holding `locked` atoms of asset A (assuming an explicit
+// transaction whose covenant input carries no asset issuance or reissuance, as
+// buildFillTx / serializeExplicitTx build; full raw-tx issuance validation
+// lives in seqdex's CheckFillTx). It returns what the leaf read when its script
+// succeeds, and throws naming the failing step otherwise, in the leaf's own
+// order (see CheckFill in seqdex pkg/covenant/fills.go).
 export function checkFill(order, outs, k, locked){
   locked = BigInt(locked); k = BigInt(k);
   const tap = deriveTaptree(order);
@@ -437,7 +507,7 @@ export function buildFillTx(spec){
     const order = orderFromTerms(t.terms);
     const p = planFill(order, t.locked, t.filled, k);
     plans.push(p);
-    ins.push({ txid: t.txid, vout: t.vout >>> 0, witness: p.witness });
+    ins.push({ txid: t.txid, vout: t.vout, witness: p.witness });
     const credit = credits[k] ? BigInt(credits[k]) : p.requiredB;
     if (credit < p.requiredB) throw new Error(`take ${k}: credit ${credit} below the ceiling price ${p.requiredB}`);
     outs.push({ asset: hexToBytes(order.assetB), value: credit, script: concat(Uint8Array.of(OP_1, 0x20), hexToBytes(order.makerProg)) });
@@ -451,7 +521,7 @@ export function buildFillTx(spec){
     if (eq(gap.asset, hexToBytes(order.assetA))) throw new Error(`take ${k}: the gap at ${p.remainderIndex} holds the asset the order sells, which the leaf reads as a remainder`);
     outs.push(gap);
   });
-  for (const i of (spec.inputs || [])) ins.push({ txid: i.txid, vout: i.vout >>> 0, witness: [] });
+  for (const i of (spec.inputs || [])) ins.push({ txid: i.txid, vout: i.vout, witness: [] });
   for (const o of (spec.tail || [])) outs.push(explicitOutput(o.asset, o.value, o.script));
   takes.forEach((t, k) => {
     try { checkFill(orderFromTerms(t.terms), outs, k, t.locked); }
@@ -474,7 +544,13 @@ export function serializeExplicitTx(version, ins, outs, lockTime){
     p.push(Uint8Array.of(hasWit ? 1 : 0));
     p.push(compactSize(ins.length));
     for (const i of ins){
-      p.push(hexToBytes(i.txid).reverse(), u32(i.vout), varBytes(new Uint8Array(0)), u32(i.sequence ?? 0xffffffff));
+      const txidBytes = hexToBytes(i.txid);
+      if (txidBytes.length !== 32)
+        throw new Error(`invalid outpoint txid length ${txidBytes.length} (expected 32 bytes)`);
+      const vout = i.vout;
+      if (typeof vout !== 'number' || !Number.isInteger(vout) || vout < 0 || vout >= 0x40000000)
+        throw new Error(`invalid outpoint vout ${i.vout} (Elements issuance/pegin flags forbidden in explicit fill tx)`);
+      p.push(txidBytes.reverse(), u32(vout), varBytes(new Uint8Array(0)), u32(i.sequence ?? 0xffffffff));
     }
     p.push(compactSize(outs.length));
     for (const o of outs){
