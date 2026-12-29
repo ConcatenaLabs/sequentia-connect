@@ -285,16 +285,39 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
   let network = null;
   const mode = cfg.mode === 'developer' ? 'developer' : 'user';
 
-  async function chainInfo() {
-    if (network) return network;
+  async function chainInfo({ fresh = false } = {}) {
+    if (network && !fresh) return network;
     if (core) {
       const ci = await core.ncall('getblockchaininfo');
-      network = { network: ci.chain === 'test' ? 'sequentia-testnet' : ci.chain, genesis: await core.ncall('getblockhash', [0]) };
+      const net = { network: ci.chain === 'test' ? 'sequentia-testnet' : ci.chain, genesis: await core.ncall('getblockhash', [0]) };
+      network = net;
+      return net;
     } else if (leaves) {
       const i = await leaves.call(['info']);
-      network = { network: i.chain === 'test' ? 'sequentia-testnet' : i.chain, genesis: i.genesis_hash || (i.wallet && i.wallet.genesis_hash) || null };
-    } else network = { network: 'unknown', genesis: null };
-    return network;
+      const net = { network: i.chain === 'test' ? 'sequentia-testnet' : i.chain, genesis: i.genesis_hash || (i.wallet && i.wallet.genesis_hash) || null };
+      network = net;
+      return net;
+    }
+    const net = { network: 'unknown', genesis: null };
+    network = net;
+    return net;
+  }
+
+  async function coreVersionInfo() {
+    if (!core) return null;
+    try {
+      const ni = await core.ncall('getnetworkinfo');
+      if (!ni || typeof ni !== 'object') return null;
+      const version = Number.isInteger(ni.version) && ni.version > 0 ? ni.version : null;
+      // Strip user-agent comments (e.g. -uacomment=emissio-<code>) so pre-session
+      // getNetwork() exposes client identity/version without leaking operator tags.
+      const rawSubver = typeof ni.subversion === 'string' ? ni.subversion : null;
+      const subversion = rawSubver ? rawSubver.replace(/\([^)]*\)/g, '') : null;
+      if (version === null && subversion === null) return null;
+      return { version, subversion };
+    } catch {
+      return null;
+    }
   }
 
   // The account a site sees: one Sequentia address of the Core wallet, kept, unblinded
@@ -469,7 +492,11 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
       ...(core ? ['sequentia-core', 'sign-message', 'pset-site-built', 'pset-sighash'] : []), ...(bitcoin ? ['bitcoin-core'] : []), ...lightning.map((l) => 'lightning-' + l.chain), ...(leaves ? ['leaves'] : []),
       ...(mkt ? ORDER_FEATURES : []),
     ], events: ['accountsChanged', 'disconnect', 'modeChanged'] }),
-    getNetwork: () => chainInfo(),
+    getNetwork: async () => {
+      const info = await chainInfo({ fresh: true });
+      const coreInfo = await coreVersionInfo();
+      return coreInfo ? { ...info, core: coreInfo } : info;
+    },
     getWalletMode: async () => ({ mode }),
     getAccounts: async (p, ctx) => ({ accounts: ctx.connected ? [await accountOf()] : [] }),
     connect: async (p, ctx) => {
