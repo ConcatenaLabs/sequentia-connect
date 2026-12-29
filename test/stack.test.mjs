@@ -196,3 +196,70 @@ test('payInvoice and createInvoice await registry precision, resolve omitted p.a
     }
   }, { delayMs: 30, failFirst: true });
 });
+
+test('getNetwork returns fresh Core version and network across live upgrades, wrong networks, and unreachable RPCs', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sequentia-connect-net-'));
+  const input = new PassThrough(), output = new PassThrough();
+  const approver = terminalApprover({ input, output, timeoutMs: 2000 });
+  let chain = 'test';
+  let version = 250300;
+  let subversion = '/Sequentia Core:25.3.0(emissio-0123456789)/';
+  let failBlockchain = false;
+  let failNetwork = false;
+  const core = {
+    async ncall(m) {
+      if (m === 'getblockchaininfo') {
+        if (failBlockchain) throw new Error('ECONNREFUSED');
+        return { chain };
+      }
+      if (m === 'getblockhash') return 'aa'.repeat(32);
+      if (m === 'getnetworkinfo') {
+        if (failNetwork) throw new Error('networkinfo failed');
+        return { version, subversion };
+      }
+      throw new Error('unexpected core ncall ' + m);
+    },
+    async wcall() { throw new Error('unexpected wcall'); },
+  };
+  const stack = makeStack({
+    cfg: { mode: 'user' },
+    core, bitcoin: null, lightning: [], leaves: null,
+    approver, datadir: dir, version: '0.2.1',
+  });
+  const ctx = { origin: ORIGIN, connected: false, grant: async (a) => a, emit: () => {} };
+  try {
+    // 1. Initial incompatible testnet Core version.
+    const r1 = await stack.handle('getNetwork', {}, ctx);
+    assert.deepEqual(r1, {
+      network: 'sequentia-testnet',
+      genesis: 'aa'.repeat(32),
+      core: { version: 250300, subversion: '/Sequentia Core:25.3.0/' },
+    });
+
+    // 2. Live Core upgrade without restarting sequentia-connect: fresh check sees 25.3.2.
+    version = 250302;
+    subversion = '/Sequentia Core:25.3.2/';
+    const r2 = await stack.handle('getNetwork', {}, ctx);
+    assert.deepEqual(r2.core, { version: 250302, subversion: '/Sequentia Core:25.3.2/' });
+
+    // 3. Different network (e.g. main / regtest) reflected freshly.
+    chain = 'main';
+    const r3 = await stack.handle('getNetwork', {}, ctx);
+    assert.equal(r3.network, 'main');
+    assert.deepEqual(r3.core, { version: 250302, subversion: '/Sequentia Core:25.3.2/' });
+
+    // 4. getnetworkinfo fails: core omitted cleanly without crashing getNetwork.
+    failNetwork = true;
+    const r4 = await stack.handle('getNetwork', {}, ctx);
+    assert.equal(r4.network, 'main');
+    assert.equal('core' in r4, false);
+
+    // 5. Core RPC unreachable: getNetwork rejects rather than returning stale cached info.
+    failNetwork = false;
+    failBlockchain = true;
+    await assert.rejects(() => stack.handle('getNetwork', {}, ctx), /ECONNREFUSED/);
+  } finally {
+    approver.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
