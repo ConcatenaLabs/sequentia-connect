@@ -697,6 +697,27 @@ test('an approval that comes too late signs nothing', async () => {
   }
 });
 
+test('the same terms prepared again do not make the first approval last longer', async () => {
+  const method = 'dexFillPayLock', w = wallet(), start = w.clock, held = [];
+  // Both payloads as the provider builds them, caught on their way to confirm.
+  const backend = { [method]: { prepare: w.hooks[method].prepare, confirm: async (p) => { held.push(p); throw new Error('held'); } } };
+  const provider = createSeqdexProvider({ ...w.providerDeps, backend });
+  for (const ms of [0, 140_000]) {
+    w.clock = start + ms;
+    await assert.rejects(provider.request(method, ASKS[method], w.site), failed);
+  }
+  const [first, second] = held;
+  assert.deepEqual([first.params, first.review], [second.params, second.review], 'the same terms');
+  assert.notEqual(first.commitment, second.commitment);
+  assert.equal(QUOTE_MS, 150_000);
+  w.clock = start + 160_000;
+  await assert.rejects(w.hooks[method].confirm(first), { ...mismatch, message: 'the quote expired' });
+  assert.deepEqual(w.calls, [], 'nothing was signed for the expired approval');
+  assert.deepEqual(await w.hooks[method].confirm(second), { swapId: TXID, state: 'pending' });
+  for (const used of [first, second]) await assert.rejects(w.hooks[method].confirm(used), { ...mismatch, message: 'no such quote' });
+  assert.deepEqual(w.kinds(), ['commit']);
+});
+
 test('a wallet locked or changed during the approval signs nothing', async () => {
   for (const method of SIGNS) {
     for (const next of [null, undefined, '', 'wallet-1/unlock-2', 'wallet-2/unlock-1']) {

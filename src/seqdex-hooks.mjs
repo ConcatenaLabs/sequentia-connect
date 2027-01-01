@@ -54,7 +54,7 @@
 // field, `ok: false` or an `error` refuses it. An adapter that cannot serve for now throws an error
 // with the code SEQDEX_UNAVAILABLE, which reaches the provider as it is unless a signature may have
 // been made by then.
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { codedError, normalize, hex, approvalDisplay, accountResult, creditResult } from './seqdex-terms.mjs';
 
 const VERIFIERS = ['perpVerifyPortfolioSignatures', 'perpValidatePortfolio', 'perpVerifyMarket', 'perpMinimumFee',
@@ -448,9 +448,12 @@ export function createSeqdexHooks(deps) {
       need(intent.method === method && typeof intent.origin === 'string' && intent.origin, 'not a request for this hook');
       return { origin: intent.origin, params: snapshot(normalize(method, intent.params)) };
     }
-    function finish(origin, params, built) {
+    // `id` is of one preparation alone. The same terms prepared again are another commitment, with
+    // an expiry of its own. `terms` is what the two have in common.
+    function finish(id, origin, params, built) {
       const review = snapshot(built.review), operation = snapshot(built.operation);
-      return { review, operation, commitment: hash(['seqdex-hooks/1', origin, method, params, review, operation]) };
+      const terms = hash([origin, method, params, review, operation]);
+      return { review, operation, terms, commitment: hash(['seqdex-hooks/1', id, terms]) };
     }
     // A builder's figures have to make an approval before one is ever shown. This is the provider's
     // digest for exactly that approval, so confirm knows it from any other.
@@ -470,11 +473,12 @@ export function createSeqdexHooks(deps) {
       const held = signedIn(), at = now();
       const { origin, params } = readIntent(raw);
       const built = await build({ origin, params, at });
-      const { review, commitment } = finish(origin, params, built);
+      const id = randomBytes(16).toString('hex');
+      const { review, terms, commitment } = finish(id, origin, params, built);
       const digest = await digestOf(origin, params, review, commitment);
       const ends = built.quote.expires_at;
       need(ends === undefined || Number.isSafeInteger(ends), 'unreadable quote expiry');
-      const rec = { method, origin, params, review, digest, quote: built.quote, session: held, at, expires: Math.min(at + ttlMs, ends ?? Infinity) };
+      const rec = { id, terms, method, origin, params, review, digest, quote: built.quote, session: held, at, expires: Math.min(at + ttlMs, ends ?? Infinity) };
       checkStill(rec);
       for (const [k, r] of pending) if (now() >= r.expires) pending.delete(k);
       pending.set(commitment, rec);
@@ -490,13 +494,15 @@ export function createSeqdexHooks(deps) {
         need(origin === rec.origin && same(params, rec.params) && same(said.review, rec.review), 'the approval is for other terms');
         need(said.digest === rec.digest, 'the approval showed something else');
         checkStill(rec);
-        const again = finish(origin, params, await build({ origin, params, at: rec.at, quote: rec.quote }));
+        const again = finish(rec.id, origin, params, await build({ origin, params, at: rec.at, quote: rec.quote }));
         need(again.commitment === said.commitment, 'the operation changed');
         operation = again.operation;
         checkStill(rec);
       } catch (e) {
         throw isUnavailable(e) ? e : mismatch(e?.message || 'unreadable approval');
       }
+      // The same quote prepared more than once is still one quote: the other approvals of it end here.
+      for (const [k, r] of pending) if (r.terms === rec.terms) pending.delete(k);
       // From here on only the guard's own refusal, before it first let a signature through, can
       // promise that nothing was signed.
       let passed = false, refusal = null;
@@ -518,13 +524,17 @@ export function createSeqdexHooks(deps) {
     }
 
     async function confirm(raw) {
-      let said, rec;
+      let said, commitment;
       try {
         said = snapshot(raw);
-        rec = pending.get(said.commitment);
+        ({ commitment } = said);
       } catch { throw mismatch('unreadable approval'); }
-      pending.delete(said.commitment);   // a quote is used once, whatever comes of it
-      return inTurn(() => signApproved(said, rec));
+      // Looked up only in its turn, so that the approval before it can have ended this one.
+      return inTurn(() => {
+        const rec = pending.get(commitment);
+        pending.delete(commitment);   // an approval is used once, whatever comes of it
+        return signApproved(said, rec);
+      });
     }
     return Object.freeze({ prepare, confirm });
   }
