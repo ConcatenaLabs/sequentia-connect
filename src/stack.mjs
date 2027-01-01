@@ -14,6 +14,7 @@ import { market as makeMarket } from './market.mjs';
 import { Rejected, cleanTerminalText } from './approve.mjs';
 import { PROVIDER } from './server.mjs';
 import { ORDER_FEATURES } from '../vendor/market-plan.js';
+import { createSeqdexProvider } from './seqdex-provider.mjs';
 import { signPsetWithCore, validateBase64Pset } from './pset.mjs';
 
 const SILENT_NO_SESSION = new Set(['getCapabilities', 'getNetwork', 'getWalletMode', 'getAccounts', 'connect']);
@@ -255,11 +256,15 @@ export function assetMeta({ registry, core } = {}) {
   const ready = refresh();
   const meta = {
     ready,
-    ticker: (h) => {
+    name: (h) => {
       if (h === 'BTC') return 'BTC';
       const key = String(h || '');
       const raw = (idx[key] && idx[key][1]) || labels[key] || '';
-      const safe = cleanTerminalText(raw).trim().slice(0, 32);
+      return cleanTerminalText(raw).trim().slice(0, 32);
+    },
+    ticker: (h) => {
+      const key = String(h || '');
+      const safe = meta.name(key);
       return safe || (isHex64(key) ? key.slice(0, 8) + '…' : cleanTerminalText(key).trim() || 'unknown');
     },
     precision: async (h) => { await refresh(); return h === 'BTC' ? 8 : (idx[h] && validPrec(idx[h][3]) ? idx[h][3] : 8); },
@@ -276,8 +281,9 @@ export function assetMeta({ registry, core } = {}) {
   return meta;
 }
 
-export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, datadir, version, log = () => {} }) {
+export function makeStack({ cfg, core, bitcoin, lightning, leaves, seqdex, approver, datadir, version, log = () => {} }) {
   const meta = assetMeta({ registry: cfg.registry, core });
+  const dex = createSeqdexProvider({ backend: seqdex, approver, meta, notConnected });
   const mkt = core && cfg.relay && cfg.seqobCli ? makeMarket({ core, relay: cfg.relay.replace(/\/+$/, ''), seqobCli: cfg.seqobCli, datadir, meta, log }) : null;
   const stateFile = path.join(datadir, 'state.json');
   const state = (() => { try { return JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { return {}; } })();
@@ -341,6 +347,7 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
   if (mkt) methods.push('placeOrder', 'getOrders', 'cancelOrder');
   if (lightning.length) methods.push('lnChannels', 'createInvoice', 'payInvoice');
   if (leaves) methods.push('getLeafBalances', 'getLeafAddress', 'requestLeafReceive');
+  methods.push(...dex.methods);
 
   async function nativeAssetLabel() {
     const ci = await chainInfo().catch(() => ({ network: null }));
@@ -490,7 +497,7 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
   const handlers = {
     getCapabilities: async () => ({ provider: PROVIDER, version, network: (await chainInfo().catch(() => ({ network: null }))).network, methods, features: [
       ...(core ? ['sequentia-core', 'sign-message', 'pset-site-built', 'pset-sighash'] : []), ...(bitcoin ? ['bitcoin-core'] : []), ...lightning.map((l) => 'lightning-' + l.chain), ...(leaves ? ['leaves'] : []),
-      ...(mkt ? ORDER_FEATURES : []),
+      ...(mkt ? ORDER_FEATURES : []), ...dex.features,
     ], events: ['accountsChanged', 'disconnect', 'modeChanged'] }),
     getNetwork: async () => {
       const info = await chainInfo({ fresh: true });
@@ -503,8 +510,12 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
       const account = await accountOf();
       if (ctx.connected) return account;
       const seen = core ? 'your balances, and your staking delegation status' : 'your balances';
+      const reads = [];
+      if (dex.methods.includes('getFeeCreditStatus')) reads.push('fee credit balances');
+      if (dex.methods.includes('getPerpAccount')) reads.push('perpetuals account for this site');
       const ok = await approver.ask({ title: 'A site asks to connect', origin: ctx.origin, lines: [
         `It will see: ${account.address}${account.btcAddress ? ' and ' + account.btcAddress : ''}, ${seen}.`,
+        ...(reads.length ? [`It will also see your ${reads.join(' and ')}.`] : []),
         'It can ask for trades, staking actions and payments; each one is shown here first, and nothing is signed until you approve it.',
       ] });
       if (!ok) throw new Rejected();
@@ -1164,9 +1175,10 @@ export function makeStack({ cfg, core, bitcoin, lightning, leaves, approver, dat
   return {
     meta, market: mkt, methods, dropActiveBuilds,
     async handle(method, params, ctx) {
+      if (dex.handles(method)) return dex.request(method, params, ctx);
       if (!methods.includes(method)) throw new Error(`this wallet does not serve ${method}`);
       if (!SILENT_NO_SESSION.has(method) && !ctx.connected) throw notConnected();
-      return handlers[method](params, ctx);
+      return handlers[method](params && typeof params === 'object' ? params : {}, ctx);
     },
   };
 }

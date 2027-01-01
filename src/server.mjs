@@ -91,9 +91,10 @@ export function startServer({ port, origins, stack, datadir, version, log = () =
         body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       } catch { return send(400, { error: 'the request is not JSON of at most 512 KiB' }, cors); }
       const method = String(body.method || '');
-      const params = body.params && typeof body.params === 'object' ? body.params : {};
+      const { params = {} } = body;
       const ctx = {
-        origin, connected: !!sess,
+        origin,
+        get connected() { return !!sess && sessions[token] === sess; },
         grant: async (account) => {
           const t = crypto.randomBytes(32).toString('hex');
           sessions[t] = { origin, at: Date.now() };

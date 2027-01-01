@@ -29,7 +29,7 @@ sees them.
 | `signPset` | signs your Core wallet's inputs in a site-built PSET without finalizing or broadcasting | yes |
 | `broadcast` | finalizes a signed PSET or relays a raw hex transaction via Core's `sendrawtransaction` | no |
 | `getStakerPublicKey` | your wallet's primary staking public key (66-hex compressed, or `null` when none) | no |
-| `getDelegationState` | your wallet's staking delegation status, staked weight and liquid native balance | no |
+| `getDelegationState` | your wallet's staking delegation status, staked weight and liquid SEQ or tSEQ balance | no |
 | `delegateToPool` | delegates your stake weight to a pool signer (join or move) | yes |
 | `undelegatePool` | reclaims your delegation record and stops delegating | yes |
 | `claimPoolRewards` | sweeps eligible split-pool rewards for a pool signer | yes |
@@ -44,6 +44,23 @@ sees them.
 
 A method whose part of the stack is not configured is not listed in
 `getCapabilities`, and a site that asks for it anyway is refused.
+
+**SeqDEX Bitcoin fills and perpetuals.** These methods require a connected site
+and an unlocked wallet. Each change needs a separate terminal approval.
+
+| Feature | Methods | What it does |
+| --- | --- | --- |
+| `paylock` | `dexFillPayLock` | fills an interactive or covenant order against BTC |
+| `confidential-btc` | `dexSwapConfidentialBtc` | swaps with a confidential Sequentia leg and a public Bitcoin payment |
+| `fee-credit` | `getFeeCreditStatus` | reads available and locked credits without prompting |
+| `perp-vault` | `getPerpAccount`, `openPerpAccount`, `placePerpOrder`, `splicePerpAccount`, `pledgePerpBtc`, `exitPerpAccount` | reads this site's vault silently, opens it, trades, changes collateral, pledges BTC or starts a unilateral exit |
+| `perp-btc-pairs` | `placePerpOrder` | approves both USD legs of a BTC pair in one atomic state change |
+
+The daemon ships without these wallet hooks. Pass a `seqdex` object keyed by
+method name to `makeStack` to enable them. Each read needs a function and each
+change needs both `prepare` and `confirm`. Missing methods stay hidden and return
+`SEQDEX_UNAVAILABLE`. The `perp-vault` feature requires all six methods.
+The wallet must verify the operation against its quote again before signing.
 
 **Orders.** The book is the on-chain relay's covenant orders, read both ways round
 by the daemon itself; the plan of a trade is the same arithmetic the extension uses
@@ -90,7 +107,7 @@ gained a signature before returning `{ pset }`. `broadcast` finalizes a signed P
 on Bitcoin when `chain: 'bitcoin'` is configured).
 
 **Staking.** When a Sequentia Core wallet is configured, `getDelegationState` reads its
-delegation records (`listdelegations`) and liquid native balance (`getbalances`).
+delegation records (`listdelegations`) and liquid SEQ or tSEQ balance (`getbalances`).
 `delegateToPool` and `undelegatePool` dry-run the transaction via Core's `buildonly`
 first so the terminal prompt shows the exact delegation record amount, any separate
 authorization payment, returned amount and network fees before waiting for your `yes`;
